@@ -1,6 +1,9 @@
 mod backend;
 
-use backend::{ConnectParams, Protocol, RemoteCmd, RemoteEntry, RemoteEvent, RemoteHandle};
+use backend::{
+    AuthMethod, ConnectParams, HostKeyQuery, Protocol, RemoteCmd, RemoteEntry, RemoteEvent,
+    RemoteHandle,
+};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +46,7 @@ struct Session {
     remote: Option<RemoteHandle>,
     remote_proto: String,
     remote_loading: bool,
+    pending_hostkey: Option<HostKeyQuery>,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -60,6 +64,7 @@ impl Session {
             remote: None,
             remote_proto: String::new(),
             remote_loading: false,
+            pending_hostkey: None,
             local_items,
             remote_items: Vec::new(),
         }
@@ -87,6 +92,13 @@ impl Session {
         self.connected = false;
         self.remote_items.clear();
         self.remote_path.clear();
+        self.pending_hostkey = None;
+    }
+
+    fn remote_send(&self, cmd: RemoteCmd) {
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(cmd);
+        }
     }
 
     fn remote_list_dir(&mut self, path: &str) {
@@ -101,47 +113,15 @@ impl Session {
         self.remote.is_some() && self.connected
     }
 
-    fn poll_remote_events(&mut self, log: &mut dyn FnMut(String)) {
+    /// Drain pending events; the app handles them with full state access.
+    fn drain_remote_events(&mut self) -> Vec<RemoteEvent> {
         let mut events = Vec::new();
         if let Some(remote) = &self.remote {
             while let Ok(evt) = remote.evt_rx.try_recv() {
                 events.push(evt);
             }
         }
-        for evt in events {
-            match evt {
-                RemoteEvent::Connected { cwd, proto } => {
-                    self.connected = true;
-                    self.remote_loading = false;
-                    self.remote_proto = proto.to_string();
-                    self.remote_path = cwd;
-                    self.remote_items.clear();
-                    log(format!("Connected via {proto} to {}", self.name));
-                    self.remote_list_dir(&self.remote_path.clone());
-                }
-                RemoteEvent::ConnectFailed(err) => {
-                    self.remote_loading = false;
-                    self.disconnect_remote();
-                    log(format!("Connection failed: {err}"));
-                }
-                RemoteEvent::ListDir { path, result } => {
-                    self.remote_loading = false;
-                    match result {
-                        Ok(entries) => {
-                            self.remote_items = entries.iter().map(remote_entry_to_item).collect();
-                            if !path.is_empty() {
-                                self.remote_path = path;
-                            }
-                        }
-                        Err(err) => log(format!("LIST failed: {err}")),
-                    }
-                }
-                RemoteEvent::Log(msg) => log(msg),
-                RemoteEvent::Closed => {
-                    self.disconnect_remote();
-                }
-            }
-        }
+        events
     }
 }
 
@@ -207,6 +187,27 @@ fn format_size(size: u64) -> String {
     }
 }
 
+fn join_remote(dir: &str, name: &str) -> String {
+    let d = dir.trim_end_matches('/');
+    if d.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{d}/{name}")
+    }
+}
+
+fn click_select(selected: &mut Vec<String>, name: &str, ctrl: bool) {
+    if ctrl {
+        if let Some(pos) = selected.iter().position(|n| n == name) {
+            selected.remove(pos);
+        } else {
+            selected.push(name.to_string());
+        }
+    } else {
+        *selected = vec![name.to_string()];
+    }
+}
+
 fn remote_parent(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     match trimmed.rfind('/') {
@@ -241,8 +242,10 @@ struct RustyScpApp {
     show_console: bool,
     console_lines: Vec<String>,
     console_input: String,
-    selected_local: Option<usize>,
-    selected_remote: Option<usize>,
+    local_selected: Vec<String>,
+    remote_selected: Vec<String>,
+    active_transfers: Vec<ActiveTransfer>,
+    op_dialog: Option<OpDialog>,
     path_edit: String,
     remote_edit: String,
     open_session_dialog: bool,
@@ -252,7 +255,36 @@ struct RustyScpApp {
     pass_input: String,
     proto_sel: Protocol,
     port_input: String,
+    auth_kind: AuthKind,
+    key_path_input: String,
+    key_pass_input: String,
     status_message: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthKind {
+    Password,
+    PrivateKey,
+}
+
+struct ActiveTransfer {
+    name: String,
+    done: u64,
+    total: u64,
+}
+
+#[derive(Clone, Copy)]
+enum OpKind {
+    Mkdir,
+    Rename,
+    Chmod,
+}
+
+struct OpDialog {
+    kind: OpKind,
+    /// Remote path the operation applies to (dir for Mkdir, file for Rename/Chmod).
+    path: String,
+    input: String,
 }
 
 impl RustyScpApp {
@@ -266,8 +298,10 @@ impl RustyScpApp {
                 "RustySCP console — tapez une commande ou utilisez le menu Commandes.".into(),
             ],
             console_input: String::new(),
-            selected_local: None,
-            selected_remote: None,
+            local_selected: Vec::new(),
+            remote_selected: Vec::new(),
+            active_transfers: Vec::new(),
+            op_dialog: None,
             path_edit: String::new(),
             remote_edit: String::new(),
             open_session_dialog: false,
@@ -277,19 +311,90 @@ impl RustyScpApp {
             pass_input: String::new(),
             proto_sel: Protocol::Sftp,
             port_input: Protocol::Sftp.default_port().to_string(),
+            auth_kind: AuthKind::Password,
+            key_path_input: String::new(),
+            key_pass_input: String::new(),
             status_message: "Prêt".into(),
         }
     }
 
     fn poll_remote_events(&mut self) {
-        let log_lines = &mut self.console_lines;
-        for s in &mut self.sessions {
-            s.poll_remote_events(&mut |msg| {
-                log_lines.push(msg);
-                if log_lines.len() > 500 {
-                    log_lines.remove(0);
+        for i in 0..self.sessions.len() {
+            let events = self.sessions[i].drain_remote_events();
+            for evt in events {
+                match evt {
+                    RemoteEvent::Connected { cwd, proto } => {
+                        let name = self.sessions[i].name.clone();
+                        {
+                            let s = &mut self.sessions[i];
+                            s.connected = true;
+                            s.remote_loading = false;
+                            s.remote_proto = proto.to_string();
+                            s.remote_path = cwd;
+                            s.remote_items.clear();
+                            s.pending_hostkey = None;
+                        }
+                        self.log(format!("Connected via {proto} to {name}"));
+                        let p = self.sessions[i].remote_path.clone();
+                        self.sessions[i].remote_list_dir(&p);
+                    }
+                    RemoteEvent::ConnectFailed(err) => {
+                        self.sessions[i].remote_loading = false;
+                        self.sessions[i].disconnect_remote();
+                        self.log(format!("Connection failed: {err}"));
+                    }
+                    RemoteEvent::ListDir { path, result } => {
+                        self.sessions[i].remote_loading = false;
+                        match result {
+                            Ok(entries) => {
+                                self.sessions[i].remote_items =
+                                    entries.iter().map(remote_entry_to_item).collect();
+                                if !path.is_empty() {
+                                    self.sessions[i].remote_path = path;
+                                }
+                            }
+                            Err(err) => self.log(format!("LIST failed: {err}")),
+                        }
+                    }
+                    RemoteEvent::HostKeyQuery(q) => {
+                        self.sessions[i].pending_hostkey = Some(q);
+                    }
+                    RemoteEvent::OpDone { description, result } => {
+                        match result {
+                            Ok(()) => {
+                                self.log(format!("{description}: OK"));
+                                // Refresh the listing after a successful op.
+                                let p = self.sessions[i].remote_path.clone();
+                                if !p.is_empty() {
+                                    self.sessions[i].remote_list_dir(&p);
+                                }
+                            }
+                            Err(err) => self.log(format!("{description}: {err}")),
+                        }
+                    }
+                    RemoteEvent::TransferProgress { name, done, total } => {
+                        if let Some(t) =
+                            self.active_transfers.iter_mut().find(|t| t.name == name)
+                        {
+                            t.done = done;
+                            t.total = total;
+                        } else {
+                            self.active_transfers.push(ActiveTransfer { name, done, total });
+                        }
+                    }
+                    RemoteEvent::TransferDone { name, result } => {
+                        self.active_transfers.retain(|t| t.name != name);
+                        match result {
+                            Ok(()) => self.log(format!("Transfer complete: {name}")),
+                            Err(err) => self.log(format!("Transfer failed ({name}): {err}")),
+                        }
+                    }
+                    RemoteEvent::Log(msg) => self.log(msg),
+                    RemoteEvent::Closed => {
+                        self.sessions[i].disconnect_remote();
+                    }
                 }
-            });
+            }
         }
     }
 }
@@ -312,6 +417,11 @@ impl eframe::App for RustyScpApp {
         egui::CentralPanel::default().show(ui, |ui| {
             self.file_panes(ui);
         });
+        if !self.active_transfers.is_empty() {
+            egui::Panel::bottom("transfers").show(ui, |ui| {
+                self.transfers_panel(ui);
+            });
+        }
         if self.show_console {
             egui::Panel::bottom("console").show(ui, |ui| {
                 self.console_panel(ui);
@@ -555,40 +665,65 @@ impl RustyScpApp {
         let local_path = self.sessions[active].local_path.clone();
         ui.heading("Local");
         ui.separator();
-        // Column headers
-        egui::Grid::new("local_grid").num_columns(3).striped(true).show(ui, |ui| {
-            ui.strong("Nom");
-            ui.strong("Taille");
-            ui.strong("Modifié");
-            ui.end_row();
-            for i in 0..self.sessions[active].local_items.len() {
-                let item = self.sessions[active].local_items[i].clone();
-                let resp = ui.selectable_label(
-                    self.selected_local == Some(i),
-                    if item.is_dir {
+        // Drop zone: accepts "R:<remote path>" payloads dragged from the remote pane.
+        let local_path_for_drop = local_path.clone();
+        let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
+            egui::Grid::new("local_grid").num_columns(3).striped(true).show(ui, |ui| {
+                ui.strong("Nom");
+                ui.strong("Taille");
+                ui.strong("Modifié");
+                ui.end_row();
+                for i in 0..self.sessions[active].local_items.len() {
+                    let item = self.sessions[active].local_items[i].clone();
+                    let selected = self.local_selected.iter().any(|n| *n == item.name);
+                    let label = if item.is_dir {
                         format!("📁 {}", item.name)
                     } else {
                         format!("📄 {}", item.name)
-                    },
-                );
-                if resp.clicked() {
-                    if item.is_dir {
-                        let s = &mut self.sessions[active];
-                        s.local_path = s.local_path.join(&item.name);
-                        s.refresh_local();
-                        self.selected_local = None;
-                    } else {
-                        self.selected_local = Some(i);
-                        self.status_message = format!("{} — {}", item.name, format_size(item.size));
+                    };
+                    let payload = format!("L:{}", item.name);
+                    let drag = ui.dnd_drag_source(
+                        ui.scope_id().with(("local_drag", i)),
+                        payload,
+                        |ui| ui.selectable_label(selected, label),
+                    );
+                    let resp = drag.response;
+                    if resp.clicked() {
+                        let ctrl = ui.input(|i| i.modifiers.ctrl);
+                        if item.is_dir {
+                            let s = &mut self.sessions[active];
+                            s.local_path = s.local_path.join(&item.name);
+                            s.refresh_local();
+                            self.local_selected.clear();
+                        } else {
+                            click_select(&mut self.local_selected, &item.name, ctrl);
+                            self.status_message =
+                                format!("{} — {}", item.name, format_size(item.size));
+                        }
                     }
+                    ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
+                    ui.label(item.modified.clone().unwrap_or_default());
+                    ui.end_row();
                 }
-                ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
-                ui.label(item.modified.clone().unwrap_or_default());
-                ui.end_row();
-            }
+            });
         });
+        let _ = inner;
+        if let Some(payload) = dropped {
+            if let Some(remote) = payload.strip_prefix("R:") {
+                let name = PathBuf::from(remote)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| remote.to_string());
+                let local = local_path_for_drop.join(&name);
+                self.log(format!("Download {remote} -> {}", local.display()));
+                self.sessions[active].remote_send(RemoteCmd::Download {
+                    remote: remote.to_string(),
+                    local,
+                });
+            }
+        }
         ui.separator();
-        ui.small(format!("{}", local_path.display()));
+        ui.small(format!("{}  ({} sélectionné(s))", local_path.display(), self.local_selected.len()));
     }
 
     fn remote_pane(&mut self, ui: &mut egui::Ui) {
@@ -619,6 +754,73 @@ impl RustyScpApp {
             }
         });
         ui.separator();
+        // Remote operations toolbar (only when connected).
+        if connected {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("📁+").on_hover_text("Nouveau dossier").clicked() {
+                    self.op_dialog = Some(OpDialog {
+                        kind: OpKind::Mkdir,
+                        path: remote_path.clone(),
+                        input: String::new(),
+                    });
+                }
+                if ui.button("✎").on_hover_text("Renommer la sélection").clicked() {
+                    if let Some(name) = self.remote_selected.first().cloned() {
+                        let full = join_remote(&remote_path, &name);
+                        self.op_dialog = Some(OpDialog {
+                            kind: OpKind::Rename,
+                            path: full,
+                            input: name,
+                        });
+                    }
+                }
+                if ui.button("🗑").on_hover_text("Supprimer la sélection").clicked() {
+                    let names: Vec<String> = self.remote_selected.clone();
+                    for name in &names {
+                        let is_dir = self.sessions[active]
+                            .remote_items
+                            .iter()
+                            .find(|it| it.name == *name)
+                            .map(|it| it.is_dir)
+                            .unwrap_or(false);
+                        let full = join_remote(&remote_path, name);
+                        self.sessions[active].remote_send(RemoteCmd::Remove {
+                            path: full,
+                            is_dir,
+                        });
+                    }
+                    if !names.is_empty() {
+                        self.remote_selected.clear();
+                    }
+                }
+                if ui.button("🔒").on_hover_text("Chmod la sélection").clicked() {
+                    if let Some(name) = self.remote_selected.first().cloned() {
+                        let full = join_remote(&remote_path, &name);
+                        self.op_dialog = Some(OpDialog {
+                            kind: OpKind::Chmod,
+                            path: full,
+                            input: "755".into(),
+                        });
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button("⬇")
+                    .on_hover_text("Télécharger la sélection vers le panneau local")
+                    .clicked()
+                {
+                    self.download_remote_selection(active);
+                }
+                if ui
+                    .button("⬆")
+                    .on_hover_text("Téléverser la sélection locale vers le distant")
+                    .clicked()
+                {
+                    self.upload_local_selection(active);
+                }
+            });
+        }
+        ui.separator();
         if loading {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -640,43 +842,148 @@ impl RustyScpApp {
         if !connected {
             return;
         }
-        egui::Grid::new("remote_grid").num_columns(3).striped(true).show(ui, |ui| {
-            ui.strong("Nom");
-            ui.strong("Taille");
-            ui.strong("Modifié");
-            ui.end_row();
-            for i in 0..self.sessions[active].remote_items.len() {
-                let item = self.sessions[active].remote_items[i].clone();
-                let resp = ui.selectable_label(
-                    self.selected_remote == Some(i),
-                    if item.is_dir {
+        let local_path_for_drop = self.sessions[active].local_path.clone();
+        let remote_path_for_drop = remote_path.clone();
+        let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
+            egui::Grid::new("remote_grid").num_columns(3).striped(true).show(ui, |ui| {
+                ui.strong("Nom");
+                ui.strong("Taille");
+                ui.strong("Modifié");
+                ui.end_row();
+                for i in 0..self.sessions[active].remote_items.len() {
+                    let item = self.sessions[active].remote_items[i].clone();
+                    let selected = self.remote_selected.iter().any(|n| *n == item.name);
+                    let label = if item.is_dir {
                         format!("📁 {}", item.name)
                     } else {
                         format!("📄 {}", item.name)
-                    },
-                );
-                if resp.clicked() {
-                    if item.is_dir {
-                        let s = &mut self.sessions[active];
-                        let new_path = format!(
-                            "{}/{}",
-                            s.remote_path.trim_end_matches('/'),
-                            item.name
-                        );
-                        s.remote_list_dir(&new_path);
-                        self.selected_remote = None;
-                        self.log(format!("cd {}", new_path));
-                    } else {
-                        self.selected_remote = Some(i);
+                    };
+                    let full_remote = join_remote(&remote_path, &item.name);
+                    let payload = format!("R:{full_remote}");
+                    let drag = ui.dnd_drag_source(
+                        ui.scope_id().with(("remote_drag", i)),
+                        payload,
+                        |ui| ui.selectable_label(selected, label),
+                    );
+                    let resp = drag.response;
+                    if resp.clicked() {
+                        let ctrl = ui.input(|i| i.modifiers.ctrl);
+                        if item.is_dir {
+                            let new_path = full_remote.clone();
+                            self.sessions[active].remote_list_dir(&new_path);
+                            self.remote_selected.clear();
+                            self.log(format!("cd {new_path}"));
+                        } else {
+                            click_select(&mut self.remote_selected, &item.name, ctrl);
+                        }
                     }
+                    if resp.double_clicked() && !item.is_dir {
+                        let local = local_path_for_drop.join(&item.name);
+                        self.log(format!("Download {full_remote} -> {}", local.display()));
+                        self.sessions[active].remote_send(RemoteCmd::Download {
+                            remote: full_remote.clone(),
+                            local,
+                        });
+                    }
+                    ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
+                    ui.label(item.modified.clone().unwrap_or_default());
+                    ui.end_row();
                 }
-                ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
-                ui.label(item.modified.clone().unwrap_or_default());
-                ui.end_row();
+            });
+        });
+        let _ = inner;
+        if let Some(payload) = dropped {
+            if let Some(name) = payload.strip_prefix("L:") {
+                let local = local_path_for_drop.join(name);
+                self.log(format!("Upload {} -> {remote_path_for_drop}", local.display()));
+                self.sessions[active].remote_send(RemoteCmd::Upload {
+                    local,
+                    remote_dir: remote_path_for_drop.clone(),
+                });
+            }
+        }
+        ui.separator();
+        ui.small(format!(
+            "{}  ({} sélectionné(s))",
+            remote_path,
+            self.remote_selected.len()
+        ));
+    }
+
+    fn download_remote_selection(&mut self, active: usize) {
+        let names: Vec<String> = if self.remote_selected.is_empty() {
+            Vec::new()
+        } else {
+            self.remote_selected.clone()
+        };
+        if names.is_empty() {
+            self.log("Aucun fichier distant sélectionné.".to_string());
+            return;
+        }
+        let remote_dir = self.sessions[active].remote_path.clone();
+        let local_dir = self.sessions[active].local_path.clone();
+        for name in names {
+            let remote = join_remote(&remote_dir, &name);
+            let local = local_dir.join(&name);
+            self.log(format!("Download {remote} -> {}", local.display()));
+            self.sessions[active].remote_send(RemoteCmd::Download { remote, local });
+        }
+        self.remote_selected.clear();
+    }
+
+    fn upload_local_selection(&mut self, active: usize) {
+        let names: Vec<String> = if self.local_selected.is_empty() {
+            Vec::new()
+        } else {
+            self.local_selected.clone()
+        };
+        if names.is_empty() {
+            self.log("Aucun fichier local sélectionné.".to_string());
+            return;
+        }
+        let remote_dir = self.sessions[active].remote_path.clone();
+        let local_dir = self.sessions[active].local_path.clone();
+        for name in names {
+            let local = local_dir.join(&name);
+            if !local.is_file() {
+                continue;
+            }
+            self.log(format!("Upload {} -> {remote_dir}", local.display()));
+            self.sessions[active].remote_send(RemoteCmd::Upload {
+                local,
+                remote_dir: remote_dir.clone(),
+            });
+        }
+        self.local_selected.clear();
+    }
+
+    // ----- Transfer progress -----
+    fn transfers_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Transferts :");
+            for t in &self.active_transfers {
+                let frac = if t.total > 0 {
+                    (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&t.name);
+                        ui.small(format!(
+                            "{} / {}",
+                            format_size(t.done),
+                            if t.total > 0 { format_size(t.total) } else { "?".into() }
+                        ));
+                    });
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(220.0)
+                            .text(format!("{:.0}%", frac * 100.0)),
+                    );
+                });
             }
         });
-        ui.separator();
-        ui.small(remote_path);
     }
 
     // ----- Console -----
@@ -759,8 +1066,39 @@ impl RustyScpApp {
                         ui.label("Nom d'utilisateur :");
                         ui.text_edit_singleline(&mut self.user_input);
                         ui.end_row();
-                        ui.label("Mot de passe :");
-                        ui.add(egui::TextEdit::singleline(&mut self.pass_input).password(true));
+                        ui.label("Authentification :");
+                        ui.horizontal(|ui| {
+                            for (kind, label) in [
+                                (AuthKind::Password, "Mot de passe"),
+                                (AuthKind::PrivateKey, "Clé privée"),
+                            ] {
+                                if ui.selectable_label(self.auth_kind == kind, label).clicked() {
+                                    self.auth_kind = kind;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        match self.auth_kind {
+                            AuthKind::Password => {
+                                ui.label("Mot de passe :");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pass_input).password(true),
+                                );
+                            }
+                            AuthKind::PrivateKey => {
+                                ui.label("Fichier de clé :");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.key_path_input)
+                                        .hint_text("C:\\Users\\moi\\.ssh\\id_ed25519"),
+                                );
+                                ui.end_row();
+                                ui.label("Passphrase :");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.key_pass_input)
+                                        .password(true),
+                                );
+                            }
+                        }
                         ui.end_row();
                     });
                     ui.add_space(8.0);
@@ -780,6 +1118,20 @@ impl RustyScpApp {
                                 } else {
                                     self.session_name_input.clone()
                                 };
+                                let auth = if self.proto_sel == Protocol::Sftp
+                                    && self.auth_kind == AuthKind::PrivateKey
+                                {
+                                    AuthMethod::PrivateKey {
+                                        path: self.key_path_input.trim().to_string(),
+                                        passphrase: if self.key_pass_input.is_empty() {
+                                            None
+                                        } else {
+                                            Some(self.key_pass_input.clone())
+                                        },
+                                    }
+                                } else {
+                                    AuthMethod::Password(self.pass_input.clone())
+                                };
                                 let mut s = Session::new(&name);
                                 s.remote_path = "/".to_string();
                                 s.connect_remote(ConnectParams {
@@ -787,7 +1139,7 @@ impl RustyScpApp {
                                     host: host.clone(),
                                     port,
                                     user: self.user_input.clone(),
-                                    password: self.pass_input.clone(),
+                                    auth,
                                 });
                                 self.sessions.push(s);
                                 self.active = self.sessions.len() - 1;
@@ -802,6 +1154,139 @@ impl RustyScpApp {
                 });
             if !open {
                 self.open_session_dialog = false;
+            }
+        }
+
+        // ----- Host key verification dialog -----
+        if let Some(idx) = self.sessions.iter().position(|s| s.pending_hostkey.is_some()) {
+            let mut trust = false;
+            let mut reject = false;
+            {
+                let q = self.sessions[idx].pending_hostkey.as_ref().unwrap();
+                let mut open = true;
+                egui::Window::new("Vérification de la clé d'hôte")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        if q.changed {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "ATTENTION : la clé de ce serveur a CHANGÉ depuis la dernière connexion !",
+                            );
+                            ui.add_space(6.0);
+                        } else {
+                            ui.label("Clé d'hôte inconnue pour ce serveur.");
+                        }
+                        ui.label(format!("Serveur : {}:{}", q.host, q.port));
+                        ui.label(format!("Type : {}", q.algo));
+                        ui.label(egui::RichText::new(&q.fingerprint).monospace().strong());
+                        ui.label("Empreinte SHA256 — comparez-la avec la clé affichée sur le serveur.");
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Faire confiance et connecter").clicked() {
+                                trust = true;
+                            }
+                            if ui.button("Rejeter").clicked() {
+                                reject = true;
+                            }
+                        });
+                    });
+                if !open {
+                    reject = true;
+                }
+            }
+            if trust || reject {
+                if let Some(r) = &self.sessions[idx].remote {
+                    let _ = r.hostkey_tx.send(trust);
+                }
+                self.sessions[idx].pending_hostkey = None;
+            }
+        }
+
+        // ----- Remote operation dialog (mkdir / rename / chmod) -----
+        let op_snapshot = self.op_dialog.as_ref().map(|o| {
+            (o.kind, o.path.clone(), o.input.clone())
+        });
+        if let Some((kind, op_path, mut input)) = op_snapshot {
+            let mut open = true;
+            let title = match kind {
+                OpKind::Mkdir => "Nouveau dossier distant",
+                OpKind::Rename => "Renommer",
+                OpKind::Chmod => "Permissions (chmod)",
+            };
+            let mut confirmed = false;
+            let mut cancelled = false;
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(format!("Chemin : {op_path}"));
+                    ui.add_space(6.0);
+                    let hint = match kind {
+                        OpKind::Mkdir => "Nom du dossier…",
+                        OpKind::Rename => "Nouveau nom…",
+                        OpKind::Chmod => "Mode octal, ex. 755…",
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut input).hint_text(hint),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if !open {
+                cancelled = true;
+            }
+            // Persist the typed text back into the dialog state.
+            if let Some(op) = &mut self.op_dialog {
+                op.input = input.clone();
+            }
+            if confirmed {
+                self.op_dialog = None;
+                let value = input.trim().to_string();
+                if !value.is_empty() {
+                    let active = self.active;
+                    match kind {
+                        OpKind::Mkdir => {
+                            let path = join_remote(&op_path, &value);
+                            self.sessions[active].remote_send(RemoteCmd::Mkdir(path));
+                        }
+                        OpKind::Rename => {
+                            let dir = remote_parent(&op_path);
+                            let to = join_remote(&dir, &value);
+                            self.sessions[active].remote_send(RemoteCmd::Rename {
+                                from: op_path,
+                                to,
+                            });
+                        }
+                        OpKind::Chmod => {
+                            if let Ok(mode) =
+                                u32::from_str_radix(value.trim_start_matches('0'), 8)
+                            {
+                                self.sessions[active].remote_send(RemoteCmd::Chmod {
+                                    path: op_path,
+                                    mode,
+                                });
+                            } else {
+                                self.log(
+                                    "Mode chmod invalide (octal attendu, ex. 755).",
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if cancelled {
+                self.op_dialog = None;
             }
         }
     }
