@@ -49,6 +49,8 @@ struct Session {
     connected: bool,
     remote: Option<RemoteHandle>,
     remote_proto: String,
+    /// Parameters of the active connection (for Generate URL, etc.).
+    conn_params: Option<ConnectParams>,
     remote_loading: bool,
     pending_hostkey: Option<HostKeyQuery>,
     // Left pane = local, right pane = remote
@@ -69,6 +71,7 @@ impl Session {
             connected: false,
             remote: None,
             remote_proto: String::new(),
+            conn_params: None,
             remote_loading: false,
             pending_hostkey: None,
             local_items,
@@ -84,6 +87,7 @@ impl Session {
     fn connect_remote(&mut self, params: ConnectParams) {
         self.remote = Some(backend::spawn_remote());
         self.remote_proto = params.protocol.label().to_string();
+        self.conn_params = Some(params.clone());
         self.connected = false;
         self.remote_loading = true;
         if let Some(r) = &self.remote {
@@ -99,6 +103,7 @@ impl Session {
         self.connected = false;
         self.remote_items.clear();
         self.remote_path.clear();
+        self.conn_params = None;
         self.pending_hostkey = None;
     }
 
@@ -223,6 +228,59 @@ fn remote_parent(path: &str) -> String {
     }
 }
 
+// ----- Persisted string lists (custom commands, bookmarks) -----
+
+/// Loads `<prefix>.0..N` values; `<prefix>.count` bounds the range so
+/// stale keys from older longer lists are ignored.
+fn load_named_list(prefix: &str) -> Vec<String> {
+    let count: usize = i18n::load_pref(&format!("{prefix}.count"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    (0..count)
+        .filter_map(|i| i18n::load_pref(&format!("{prefix}.{i}")))
+        .collect()
+}
+
+fn save_named_list(prefix: &str, items: &[String]) {
+    i18n::save_pref(&format!("{prefix}.count"), &items.len().to_string());
+    for (i, item) in items.iter().enumerate() {
+        i18n::save_pref(&format!("{prefix}.{i}"), item);
+    }
+}
+
+/// Bookmarks are stored as `name|path` pairs under `bookmark.N`.
+fn load_bookmarks() -> Vec<(String, String)> {
+    load_named_list("bookmark")
+        .into_iter()
+        .filter_map(|line| {
+            line.split_once('|')
+                .map(|(n, p)| (n.to_string(), p.to_string()))
+        })
+        .collect()
+}
+
+fn save_bookmarks(bookmarks: &[(String, String)]) {
+    let items: Vec<String> = bookmarks
+        .iter()
+        .map(|(n, p)| format!("{n}|{p}"))
+        .collect();
+    save_named_list("bookmark", &items);
+}
+
+/// Percent-encodes a URL path for Generate URL (keeps '/').
+fn url_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn drive_letters() -> Vec<(String, PathBuf)> {
     #[cfg(windows)]
     {
@@ -303,6 +361,17 @@ struct RustyScpApp {
     props: Option<PropsDialog>,
     remote_console_open: bool,
     remote_console_lines: Vec<String>,
+    /// Generate URL dialog (shows the session URL, copy to clipboard).
+    url_dialog: Option<String>,
+    /// Custom remote commands (Commands menu), persisted in config.
+    custom_cmds: Vec<String>,
+    custom_cmds_open: bool,
+    custom_cmd_input: String,
+    custom_cmd_edit: Option<usize>,
+    /// Remote-directory bookmarks (name, path), persisted in config.
+    bookmarks: Vec<(String, String)>,
+    bookmarks_open: bool,
+    bookmark_name_input: String,
     /// Pending delete confirmation (local or remote paths).
     confirm_delete: Option<ConfirmDelete>,
     /// Remote path currently being STATted for the properties dialog.
@@ -593,6 +662,14 @@ impl RustyScpApp {
             props: None,
             remote_console_open: false,
             remote_console_lines: Vec::new(),
+            url_dialog: None,
+            custom_cmds: load_named_list("customcmd"),
+            custom_cmds_open: false,
+            custom_cmd_input: String::new(),
+            custom_cmd_edit: None,
+            bookmarks: load_bookmarks(),
+            bookmarks_open: false,
+            bookmark_name_input: String::new(),
             confirm_delete: None,
             props_pending: None,
             sync_open: false,
@@ -905,6 +982,34 @@ impl RustyScpApp {
                         ui.close();
                     }
                     ui.separator();
+                    let connected = self.sessions[self.active].remote_connected();
+                    if ui
+                        .add_enabled(connected, egui::Button::new(self.t("commands_menu.generate_url")))
+                        .clicked()
+                    {
+                        self.url_dialog = self.session_url();
+                        ui.close();
+                    }
+                    if ui.button(&self.t("commands_menu.bookmarks")).clicked() {
+                        self.bookmarks_open = true;
+                        ui.close();
+                    }
+                    if ui.button(&self.t("commands_menu.custom_commands")).clicked() {
+                        self.custom_cmds_open = true;
+                        ui.close();
+                    }
+                    if !self.custom_cmds.is_empty() {
+                        ui.separator();
+                        let cmds = self.custom_cmds.clone();
+                        for cmd in cmds {
+                            if ui.button(&cmd).clicked() {
+                                let cmd = cmd.clone();
+                                self.run_custom_command(&cmd);
+                                ui.close();
+                            }
+                        }
+                    }
+                    ui.separator();
                     let console_label = self.t("commands_menu.console");
                     let checked = ui.checkbox(&mut self.show_console, console_label).clicked();
                     if checked {
@@ -1087,6 +1192,17 @@ impl RustyScpApp {
                             self.sessions[active].remote_list_dir(&target);
                             self.log(self.tf("log.cd", &[("path", &target)]));
                         }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.sessions[active].remote_connected(),
+                            egui::Button::new("★"),
+                        )
+                        .on_hover_text(self.t("bookmarks.title"))
+                        .clicked()
+                    {
+                        self.bookmarks_open = true;
+                        self.bookmark_name_input.clear();
                     }
                 });
             });
@@ -2181,6 +2297,9 @@ impl RustyScpApp {
         self.editor_ui(ctx);
         self.xfer_settings_dialog(ctx);
         self.prefs_dialog_ui(ctx);
+        self.url_dialog_ui(ctx);
+        self.bookmarks_ui(ctx);
+        self.custom_cmds_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -3407,6 +3526,238 @@ impl RustyScpApp {
         }
         if close || !open {
             self.editor = None;
+        }
+    }
+
+    /// WinSCP "Generate URL": session URL with credentials and current
+    /// remote path, for use in browsers or other applications.
+    fn session_url(&self) -> Option<String> {
+        let s = &self.sessions[self.active];
+        if !s.remote_connected() {
+            return None;
+        }
+        let p = s.conn_params.as_ref()?;
+        let scheme = match p.protocol {
+            Protocol::Sftp => "sftp",
+            Protocol::Scp => "scp",
+            Protocol::Ftp => "ftp",
+            Protocol::Ftps => "ftps",
+            Protocol::Webdav => "http",
+            Protocol::Webdavs => "https",
+        };
+        let mut url = format!("{scheme}://");
+        if !p.user.is_empty() {
+            url.push_str(&p.user);
+            if let AuthMethod::Password(pw) = &p.auth {
+                if !pw.is_empty() {
+                    url.push(':');
+                    url.push_str(pw);
+                }
+            }
+            url.push('@');
+        }
+        url.push_str(&p.host);
+        if p.port != p.protocol.default_port() {
+            url.push_str(&format!(":{}", p.port));
+        }
+        let path = if s.remote_path.is_empty() {
+            "/".to_string()
+        } else {
+            s.remote_path.clone()
+        };
+        url.push_str(&url_encode_path(&path));
+        Some(url)
+    }
+
+    /// Runs a custom command on the remote shell and shows the remote
+    /// console so the output is visible.
+    fn run_custom_command(&mut self, cmd: &str) {
+        let active = self.active;
+        if !self.sessions[active].remote_connected() {
+            self.log(self.t("sync.not_connected"));
+            return;
+        }
+        self.remote_console_open = true;
+        self.remote_console_lines.push(format!("$ {cmd}"));
+        self.sessions[active].remote_send(RemoteCmd::Exec {
+            command: cmd.to_string(),
+        });
+    }
+
+    fn url_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(url) = self.url_dialog.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(self.t("urldlg.title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(self.t("urldlg.hint"));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&url).monospace())
+                        .selectable(true)
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("common.copy")).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                        done = true;
+                    }
+                    if ui.button(self.t("common.close")).clicked() {
+                        done = true;
+                    }
+                });
+            });
+        if done || !open {
+            self.url_dialog = None;
+        }
+    }
+
+    fn bookmarks_ui(&mut self, ctx: &egui::Context) {
+        if !self.bookmarks_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(self.t("bookmarks.title"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([440.0, 320.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.t("bookmarks.name"));
+                    ui.text_edit_singleline(&mut self.bookmark_name_input);
+                    let can_add = !self.bookmark_name_input.trim().is_empty()
+                        && !self.sessions[self.active].remote_path.is_empty();
+                    if ui
+                        .add_enabled(can_add, egui::Button::new(self.t("bookmarks.add_current")))
+                        .clicked()
+                    {
+                        let name = self.bookmark_name_input.trim().to_string();
+                        let path = self.sessions[self.active].remote_path.clone();
+                        if !self.bookmarks.iter().any(|(n, _)| *n == name) {
+                            self.bookmarks.push((name, path));
+                            self.bookmark_name_input.clear();
+                            save_bookmarks(&self.bookmarks);
+                        }
+                    }
+                });
+                ui.separator();
+                if self.bookmarks.is_empty() {
+                    ui.label(self.t("bookmarks.empty"));
+                }
+                let mut jump: Option<String> = None;
+                let mut del: Option<usize> = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (i, (name, path)) in self.bookmarks.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.button(name).clicked() {
+                                jump = Some(path.clone());
+                            }
+                            ui.monospace(path);
+                            if ui.small_button(self.t("common.delete")).clicked() {
+                                del = Some(i);
+                            }
+                        });
+                    }
+                });
+                if let Some(p) = jump {
+                    self.sessions[self.active].remote_list_dir(&p);
+                    self.bookmarks_open = false;
+                }
+                if let Some(i) = del {
+                    self.bookmarks.remove(i);
+                    save_bookmarks(&self.bookmarks);
+                }
+            });
+        if !open {
+            self.bookmarks_open = false;
+        }
+    }
+
+    fn custom_cmds_ui(&mut self, ctx: &egui::Context) {
+        if !self.custom_cmds_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(self.t("customcmd.title"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([480.0, 320.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(self.t("customcmd.hint"));
+                ui.separator();
+                if self.custom_cmds.is_empty() {
+                    ui.label(self.t("customcmd.empty"));
+                }
+                let cmds = self.custom_cmds.clone();
+                let mut run_idx = None;
+                let mut del_idx = None;
+                let mut edit_idx = None;
+                for (i, cmd) in cmds.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.monospace(cmd);
+                        if ui.small_button(self.t("common.edit")).clicked() {
+                            edit_idx = Some(i);
+                        }
+                        if ui.small_button(self.t("common.delete")).clicked() {
+                            del_idx = Some(i);
+                        }
+                        if ui.small_button(self.t("customcmd.run")).clicked() {
+                            run_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = edit_idx {
+                    self.custom_cmd_edit = Some(i);
+                    self.custom_cmd_input = self.custom_cmds[i].clone();
+                }
+                if let Some(i) = del_idx {
+                    self.custom_cmds.remove(i);
+                    save_named_list("customcmd", &self.custom_cmds);
+                }
+                if let Some(i) = run_idx {
+                    let cmd = self.custom_cmds[i].clone();
+                    self.run_custom_command(&cmd);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_cmd_input)
+                            .desired_width(320.0),
+                    );
+                    let label = if self.custom_cmd_edit.is_some() {
+                        self.t("common.save")
+                    } else {
+                        self.t("customcmd.add")
+                    };
+                    if ui.button(label).clicked() {
+                        let v = self.custom_cmd_input.trim().to_string();
+                        if !v.is_empty() {
+                            match self.custom_cmd_edit {
+                                Some(i) => self.custom_cmds[i] = v,
+                                None => self.custom_cmds.push(v),
+                            }
+                            self.custom_cmd_input.clear();
+                            self.custom_cmd_edit = None;
+                            save_named_list("customcmd", &self.custom_cmds);
+                        }
+                    }
+                    if self.custom_cmd_edit.is_some()
+                        && ui.button(self.t("common.cancel")).clicked()
+                    {
+                        self.custom_cmd_edit = None;
+                        self.custom_cmd_input.clear();
+                    }
+                });
+            });
+        if !open {
+            self.custom_cmds_open = false;
         }
     }
 
