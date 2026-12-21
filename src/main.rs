@@ -4,6 +4,7 @@ mod site_manager;
 
 use backend::{
     AuthMethod, ConnectParams, HostKeyQuery, Protocol, RemoteCmd, RemoteEntry, RemoteEvent,
+    wildcard_match,
     RemoteHandle,
 };
 use eframe::egui;
@@ -274,6 +275,34 @@ struct RustyScpApp {
     site_pick: usize,
     /// Selected site in the Site Manager tree.
     site_sel: Option<usize>,
+    // File operations UI
+    find_open: bool,
+    find_name_mask: String,
+    find_results: Vec<String>,
+    find_searching: bool,
+    props: Option<PropsDialog>,
+    remote_console_open: bool,
+    remote_console_lines: Vec<String>,
+    /// Pending delete confirmation (local or remote paths).
+    confirm_delete: Option<ConfirmDelete>,
+    /// Remote path currently being STATted for the properties dialog.
+    props_pending: Option<String>,
+}
+
+struct PropsDialog {
+    title: String,
+    /// (label, value) rows shown read-only.
+    rows: Vec<(String, String)>,
+    /// Remote chmod mode as octal string when editable.
+    chmod: Option<String>,
+    /// Remote path the chmod applies to.
+    chmod_path: Option<String>,
+}
+
+struct ConfirmDelete {
+    remote: bool,
+    /// (path, is_dir) pairs — remote paths or local paths.
+    paths: Vec<(String, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,6 +322,8 @@ enum OpKind {
     Mkdir,
     Rename,
     Chmod,
+    /// Create a directory in the local pane.
+    LocalMkdir,
 }
 
 struct OpDialog {
@@ -427,6 +458,15 @@ impl RustyScpApp {
             site_dialog: None,
             site_pick: usize::MAX,
             site_sel: None,
+            find_open: false,
+            find_name_mask: String::from("*"),
+            find_results: Vec::new(),
+            find_searching: false,
+            props: None,
+            remote_console_open: false,
+            remote_console_lines: Vec::new(),
+            confirm_delete: None,
+            props_pending: None,
         }
     }
 
@@ -505,24 +545,43 @@ impl RustyScpApp {
                     RemoteEvent::Stat { path, result } => {
                         match result {
                             Ok(entry) => {
-                                self.sessions[i].last_remote_stat = Some(entry);
-                                let _ = path;
+                                // Open the properties dialog if this STAT was
+                                // requested via F9.
+                                if self.props_pending.as_deref() == Some(path.as_str()) {
+                                    self.props_pending = None;
+                                    self.open_props_remote(&path, &entry);
+                                } else {
+                                    self.sessions[i].last_remote_stat = Some(entry);
+                                }
                             }
-                            Err(err) => self.log(format!("STAT {path}: {err}")),
+                            Err(err) => {
+                                self.props_pending = None;
+                                self.log(format!("STAT {path}: {err}"));
+                            }
                         }
                     }
                     RemoteEvent::ExecOut { text, stderr } => {
-                        // Stream remote command output into the console panel.
+                        // Stream remote command output into the remote console.
                         if !text.is_empty() {
-                            self.console_lines.push(text);
-                            if self.console_lines.len() > 500 {
-                                self.console_lines.remove(0);
+                            self.remote_console_lines.push(text);
+                            if self.remote_console_lines.len() > 2000 {
+                                let excess = self.remote_console_lines.len() - 2000;
+                                self.remote_console_lines.drain(..excess);
                             }
                         }
                         let _ = stderr;
                     }
                     RemoteEvent::ExecDone { code } => {
+                        self.remote_console_lines
+                            .push(self.tf("console.exec_done", &[("code", &code.to_string())]));
                         self.log(self.tf("console.exec_done", &[("code", &code.to_string())]));
+                    }
+                    RemoteEvent::FindDone { entries, .. } => {
+                        for e in entries {
+                            self.find_results.push(e.name);
+                        }
+                        self.find_results.sort();
+                        self.find_results.dedup();
                     }
                     RemoteEvent::Closed => {
                         self.sessions[i].disconnect_remote();
@@ -537,6 +596,7 @@ impl eframe::App for RustyScpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_remote_events();
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        self.keyboard_shortcuts(ui);
         self.menu_bar(ui);
         self.toolbar(ui);
         self.session_tabs(ui);
@@ -559,6 +619,11 @@ impl eframe::App for RustyScpApp {
         if self.show_console {
             egui::Panel::bottom("console").show(ui, |ui| {
                 self.console_panel(ui);
+            });
+        }
+        if self.remote_console_open {
+            egui::Panel::bottom("remote_console").show(ui, |ui| {
+                self.remote_console_panel(ui);
             });
         }
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -608,6 +673,17 @@ impl RustyScpApp {
                     }
                     if ui.button(&self.t("commands_menu.rename")).clicked() {
                         self.log(self.t("log.rename_stub"));
+                        ui.close();
+                    }
+                    if ui.button(&self.t("commands_menu.find")).clicked() {
+                        self.find_open = true;
+                        ui.close();
+                    }
+                    let rc_label = self.t("commands_menu.remote_console");
+                    if ui
+                        .checkbox(&mut self.remote_console_open, rc_label)
+                        .clicked()
+                    {
                         ui.close();
                     }
                     ui.separator();
@@ -1444,6 +1520,7 @@ impl RustyScpApp {
                 OpKind::Mkdir => self.t("op_dialog.mkdir_title"),
                 OpKind::Rename => self.t("op_dialog.rename_title"),
                 OpKind::Chmod => self.t("op_dialog.chmod_title"),
+                OpKind::LocalMkdir => self.t("op_dialog.local_mkdir_title"),
             };
             let mut confirmed = false;
             let mut cancelled = false;
@@ -1456,7 +1533,7 @@ impl RustyScpApp {
                     ui.label(self.tf("op_dialog.path_label", &[("path", &op_path)]));
                     ui.add_space(6.0);
                     let hint = match kind {
-                        OpKind::Mkdir => self.t("op_dialog.hint_mkdir"),
+                        OpKind::Mkdir | OpKind::LocalMkdir => self.t("op_dialog.hint_mkdir"),
                         OpKind::Rename => self.t("op_dialog.hint_rename"),
                         OpKind::Chmod => self.t("op_dialog.hint_chmod"),
                     };
@@ -1490,6 +1567,16 @@ impl RustyScpApp {
                             let path = join_remote(&op_path, &value);
                             self.sessions[active].remote_send(RemoteCmd::Mkdir(path));
                         }
+                        OpKind::LocalMkdir => {
+                            let dir = PathBuf::from(&op_path).join(&value);
+                            match std::fs::create_dir_all(&dir) {
+                                Ok(()) => {
+                                    self.sessions[active].refresh_local();
+                                    self.log(self.tf("log.local_mkdir", &[("path", &dir.display().to_string())]));
+                                }
+                                Err(err) => self.log(format!("MKDIR {}: {err}", dir.display())),
+                            }
+                        }
                         OpKind::Rename => {
                             let dir = remote_parent(&op_path);
                             let to = join_remote(&dir, &value);
@@ -1520,6 +1607,10 @@ impl RustyScpApp {
         // ----- Site Manager + site edit dialogs -----
         self.site_manager_ui(ctx);
         self.site_dialog_ui(ctx);
+        // ----- File operation dialogs -----
+        self.props_dialog_ui(ctx);
+        self.confirm_delete_ui(ctx);
+        self.find_dialog_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -1848,6 +1939,414 @@ impl RustyScpApp {
         }
         if !cancelled {
             self.site_dialog = Some(dlg);
+        }
+    }
+
+    // ----- Keyboard shortcuts (WinSCP-style) -----
+    fn keyboard_shortcuts(&mut self, ui: &mut egui::Ui) {
+        // Don't hijack keys while typing or while a dialog is open.
+        if ui.ctx().egui_wants_keyboard_input()
+            || self.open_session_dialog
+            || self.site_manager_open
+            || self.site_dialog.is_some()
+            || self.op_dialog.is_some()
+            || self.props.is_some()
+            || self.confirm_delete.is_some()
+            || self.find_open
+        {
+            return;
+        }
+        let active = self.active;
+        let key = |k: egui::Key| ui.input(|i| i.key_pressed(k));
+        if key(egui::Key::F5) {
+            // Copy: remote selection downloads, local selection uploads.
+            if !self.remote_selected.is_empty() && self.sessions[active].remote_connected() {
+                self.download_remote_selection(active);
+            } else if !self.local_selected.is_empty() {
+                self.upload_local_selection(active);
+            }
+        } else if key(egui::Key::F7) {
+            if self.sessions[active].remote_connected() {
+                self.op_dialog = Some(OpDialog {
+                    kind: OpKind::Mkdir,
+                    path: self.sessions[active].remote_path.clone(),
+                    input: String::new(),
+                });
+            } else {
+                self.op_dialog = Some(OpDialog {
+                    kind: OpKind::LocalMkdir,
+                    path: self.sessions[active].local_path.display().to_string(),
+                    input: String::new(),
+                });
+            }
+        } else if key(egui::Key::F8) || key(egui::Key::Delete) {
+            self.request_delete_selection(active);
+        } else if key(egui::Key::F9) {
+            self.request_properties(active);
+        } else if key(egui::Key::F3) {
+            self.find_open = true;
+        } else if key(egui::Key::F2) {
+            // Rename the single selected remote file.
+            if self.sessions[active].remote_connected()
+                && self.remote_selected.len() == 1
+            {
+                let name = self.remote_selected[0].clone();
+                let full = join_remote(&self.sessions[active].remote_path, &name);
+                self.op_dialog = Some(OpDialog {
+                    kind: OpKind::Rename,
+                    path: full,
+                    input: name,
+                });
+            }
+        }
+    }
+
+    // ----- Remote console panel -----
+    fn remote_console_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong(self.t("remote_console.title"));
+            ui.separator();
+            if ui.button(&self.t("console.clear")).clicked() {
+                self.remote_console_lines.clear();
+            }
+        });
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for line in &self.remote_console_lines {
+                    ui.monospace(line);
+                }
+            });
+        ui.horizontal(|ui| {
+            let active = self.active;
+            let connected = self.sessions[active].remote_connected();
+            let remote_hint = self.t("remote_console.hint");
+            let resp = ui.add_enabled(
+                connected,
+                egui::TextEdit::singleline(&mut self.console_input)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(remote_hint),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let cmd = self.console_input.trim().to_string();
+                if !cmd.is_empty() {
+                    self.console_input.clear();
+                    if connected {
+                        self.remote_console_lines.push(format!("$ {cmd}"));
+                        self.sessions[active].remote_send(RemoteCmd::Exec { command: cmd });
+                    }
+                }
+            }
+        });
+    }
+
+    // ----- Delete with confirmation -----
+    fn request_delete_selection(&mut self, active: usize) {
+        let mut paths: Vec<(String, bool)> = Vec::new();
+        let remote_dir = self.sessions[active].remote_path.clone();
+        for name in &self.remote_selected {
+            let full = join_remote(&remote_dir, name);
+            let is_dir = self
+                .sessions[active]
+                .remote_items
+                .iter()
+                .any(|it| it.name == *name && it.is_dir);
+            paths.push((full, is_dir));
+        }
+        if !paths.is_empty() && self.sessions[active].remote_connected() {
+            self.confirm_delete = Some(ConfirmDelete { remote: true, paths });
+            return;
+        }
+        // Local selection.
+        let local_dir = self.sessions[active].local_path.clone();
+        let mut local_paths = Vec::new();
+        for name in &self.local_selected {
+            let p = local_dir.join(name);
+            let is_dir = p.is_dir();
+            local_paths.push((p.display().to_string(), is_dir));
+        }
+        if !local_paths.is_empty() {
+            self.confirm_delete = Some(ConfirmDelete { remote: false, paths: local_paths });
+        }
+    }
+
+    fn execute_confirm_delete(&mut self) {
+        let Some(cd) = self.confirm_delete.take() else { return };
+        let active = self.active;
+        if cd.remote {
+            for (path, is_dir) in &cd.paths {
+                self.sessions[active].remote_send(RemoteCmd::Remove {
+                    path: path.clone(),
+                    is_dir: *is_dir,
+                });
+            }
+            self.remote_selected.clear();
+        } else {
+            for (path, is_dir) in &cd.paths {
+                let p = PathBuf::from(path);
+                let r = if *is_dir {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
+                match r {
+                    Ok(()) => self.log(self.tf("log.deleted", &[("path", path)])),
+                    Err(err) => self.log(format!("DELETE {path}: {err}")),
+                }
+            }
+            self.local_selected.clear();
+            self.sessions[active].refresh_local();
+        }
+    }
+
+    // ----- Properties (F9) -----
+    fn request_properties(&mut self, active: usize) {
+        if !self.remote_selected.is_empty() && self.sessions[active].remote_connected() {
+            let name = self.remote_selected[0].clone();
+            let full = join_remote(&self.sessions[active].remote_path, &name);
+            self.props_pending = Some(full.clone());
+            self.sessions[active].remote_send(RemoteCmd::Stat(full));
+            return;
+        }
+        if let Some(name) = self.local_selected.first() {
+            let path = self.sessions[active].local_path.join(name);
+            self.open_props_local(&path);
+        }
+    }
+
+    fn open_props_local(&mut self, path: &Path) {
+        let meta = std::fs::metadata(path).ok();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let mut rows = vec![
+            (self.t("props.name"), name),
+            (self.t("props.path"), path.display().to_string()),
+            (
+                self.t("props.type"),
+                if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+                    self.t("props.type_dir")
+                } else {
+                    self.t("props.type_file")
+                },
+            ),
+        ];
+        if let Some(m) = &meta {
+            rows.push((
+                self.t("props.size"),
+                if m.is_dir() { "-".into() } else { format_size(m.len()) },
+            ));
+            if let Ok(t) = m.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    rows.push((self.t("props.modified"), fmt_date(d.as_secs())));
+                }
+            }
+        }
+        self.props = Some(PropsDialog {
+            title: self.tf("props.title", &[("name", &path.display().to_string())]),
+            rows,
+            chmod: None,
+            chmod_path: None,
+        });
+    }
+
+    fn open_props_remote(&mut self, path: &str, entry: &RemoteEntry) {
+        let mut rows = vec![
+            (self.t("props.name"), entry.name.clone()),
+            (self.t("props.path"), path.to_string()),
+            (
+                self.t("props.type"),
+                if entry.is_dir {
+                    self.t("props.type_dir")
+                } else {
+                    self.t("props.type_file")
+                },
+            ),
+            (
+                self.t("props.size"),
+                if entry.is_dir { "-".into() } else { format_size(entry.size) },
+            ),
+        ];
+        if let Some(mtime) = entry.modified {
+            rows.push((self.t("props.modified"), fmt_date(mtime)));
+        }
+        if let Some(perm) = entry.permissions {
+            rows.push((
+                self.t("props.permissions"),
+                format!("{perm:04o}"),
+            ));
+        }
+        self.props = Some(PropsDialog {
+            title: self.tf("props.title", &[("name", &entry.name)]),
+            rows,
+            chmod: entry
+                .permissions
+                .map(|p| format!("{:o}", p & 0o7777)),
+            chmod_path: Some(path.to_string()),
+        });
+    }
+
+    // ----- Find dialog (F3) -----
+    fn find_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.find_open {
+            return;
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let mut search = false;
+        egui::Window::new(self.t("find.title"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([480.0, 360.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.t("find.name_mask"));
+                    ui.text_edit_singleline(&mut self.find_name_mask);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("find.search")).clicked() {
+                        search = true;
+                    }
+                    if ui.button(self.t("common.close")).clicked() {
+                        close_requested = true;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.find_results.is_empty() {
+                        ui.label(self.t("find.no_results"));
+                    }
+                    for r in &self.find_results {
+                        ui.monospace(r);
+                    }
+                });
+            });
+        if !open || close_requested {
+            self.find_open = false;
+        }
+        if search {
+            self.run_find();
+        }
+    }
+
+    fn run_find(&mut self) {
+        self.find_results.clear();
+        self.find_searching = true;
+        let mask = self.find_name_mask.clone();
+        let active = self.active;
+        // Local recursive search under the current local directory.
+        let local_root = self.sessions[active].local_path.clone();
+        let mut stack = vec![local_root.clone()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if wildcard_match(&mask, &name) {
+                        self.find_results
+                            .push(p.display().to_string());
+                    }
+                    if p.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        // Remote recursive search when connected (SFTP only for now).
+        if self.sessions[active].remote_connected() {
+            let remote_root = self.sessions[active].remote_path.clone();
+            self.sessions[active]
+                .remote_send(RemoteCmd::Find { path: remote_root, mask });
+        }
+        self.find_results.sort();
+        self.find_searching = false;
+    }
+
+    // ----- Properties + find + confirm dialogs -----
+    fn props_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.props.take() else { return };
+        let mut open = true;
+        let mut close_requested = false;
+        let mut chmod_apply = false;
+        egui::Window::new(&dlg.title)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("props_grid").num_columns(2).show(ui, |ui| {
+                    for (k, v) in &dlg.rows {
+                        ui.label(k);
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                    if dlg.chmod.is_some() {
+                        ui.label(self.t("props.permissions"));
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(dlg.chmod.as_mut().unwrap());
+                            if ui.button(self.t("props.apply_chmod")).clicked() {
+                                chmod_apply = true;
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+                if ui.button(self.t("common.close")).clicked() {
+                    close_requested = true;
+                }
+            });
+        if chmod_apply {
+            if let (Some(mode_str), Some(path)) = (&dlg.chmod, &dlg.chmod_path) {
+                if let Ok(mode) = u32::from_str_radix(mode_str.trim_start_matches('0'), 8) {
+                    let active = self.active;
+                    self.sessions[active].remote_send(RemoteCmd::Chmod {
+                        path: path.clone(),
+                        mode,
+                    });
+                } else {
+                    self.log(self.t("op_dialog.chmod_invalid"));
+                }
+            }
+        }
+        if open && !close_requested {
+            self.props = Some(dlg);
+        }
+    }
+
+    fn confirm_delete_ui(&mut self, ctx: &egui::Context) {
+        let Some(cd) = &self.confirm_delete else { return };
+        let count = cd.paths.len();
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new(self.t("delete.title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(self.tf("delete.confirm", &[("n", &count.to_string())]));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("common.ok")).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button(self.t("common.cancel")).clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if !open {
+            cancelled = true;
+        }
+        if confirmed {
+            self.confirm_delete = None;
+            self.execute_confirm_delete();
+        } else if cancelled {
+            self.confirm_delete = None;
         }
     }
 

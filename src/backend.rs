@@ -85,6 +85,8 @@ pub enum RemoteCmd {
     Chmod { path: String, mode: u32 },
     /// Read attributes of a remote path (properties dialog).
     Stat(String),
+    /// Recursive name search under `path` (find dialog).
+    Find { path: String, mask: String },
     Download {
         remote: String,
         local: PathBuf,
@@ -122,6 +124,8 @@ pub enum RemoteEvent {
     TransferDone { name: String, result: Result<(), String> },
     /// Attributes of a remote path (RemoteEvent::Stat reply).
     Stat { path: String, result: Result<RemoteEntry, String> },
+    /// Recursive find finished; `name` fields are root-relative paths.
+    FindDone { mask: String, entries: Vec<RemoteEntry> },
     /// Chunk of remote command output (stdout when `stderr` is false).
     ExecOut { text: String, stderr: bool },
     /// Remote command finished with its exit code (negative on signal/none).
@@ -327,6 +331,28 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                 let result = with_conn(&mut conn, |c| remote_stat(c, &path));
                 let _ = evt_tx.send(RemoteEvent::Stat { path, result });
             }
+            RemoteCmd::Find { path, mask } => {
+                match conn.as_mut() {
+                    Some(Conn::Sftp(s)) => {
+                        let sftp = Arc::clone(&s.sftp);
+                        let evt = evt_tx.clone();
+                        s.rt.spawn(async move {
+                            let entries = sftp_find(&sftp, &path, &mask).await;
+                            let _ = evt.send(RemoteEvent::FindDone { mask, entries });
+                        });
+                    }
+                    Some(Conn::Ftp(f)) => {
+                        let entries = ftp_find(f, &path, &mask).unwrap_or_default();
+                        let _ = evt_tx.send(RemoteEvent::FindDone { mask, entries });
+                    }
+                    None => {
+                        let _ = evt_tx.send(RemoteEvent::FindDone {
+                            mask,
+                            entries: Vec::new(),
+                        });
+                    }
+                }
+            }
             RemoteCmd::Rename { from, to } => {
                 let result = with_conn(&mut conn, |c| remote_rename(c, &from, &to));
                 let _ = evt_tx.send(RemoteEvent::OpDone {
@@ -485,6 +511,34 @@ fn join_remote(dir: &str, name: &str) -> String {
     } else {
         format!("{d}/{name}")
     }
+}
+
+/// Simple wildcard matcher: `*` any run, `?` single char, case-insensitive.
+pub fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ni;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Parent directory of a remote path ('/a/b/c' -> '/a/b', '/a' -> '/').
@@ -1223,6 +1277,71 @@ fn ftp_list_entries(f: &mut FtpConn, path: &str) -> Result<Vec<(String, bool)>, 
                 if !name.is_empty() && name != "." && name != ".." {
                     out.push((name, false));
                 }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Recursive remote search; returned `name`s are root-relative paths.
+async fn sftp_find(
+    sftp: &russh_sftp::client::SftpSession,
+    root: &str,
+    mask: &str,
+) -> Vec<RemoteEntry> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.trim_end_matches('/').to_string()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = sftp.read_dir(&dir).await else { continue };
+        for e in rd {
+            let name = e.file_name().to_string();
+            let full = join_remote(&dir, &name);
+            let rel = full
+                .strip_prefix(root.trim_end_matches('/'))
+                .unwrap_or(&full)
+                .trim_start_matches('/')
+                .to_string();
+            let meta = e.metadata();
+            if wildcard_match(mask, &name) {
+                out.push(RemoteEntry {
+                    name: rel.clone(),
+                    is_dir: meta.is_dir(),
+                    size: meta.size.unwrap_or(0),
+                    modified: meta.mtime.map(u64::from),
+                    permissions: meta.permissions,
+                });
+            }
+            if meta.is_dir() {
+                stack.push(full);
+            }
+        }
+    }
+    out
+}
+
+fn ftp_find(f: &mut FtpConn, root: &str, mask: &str) -> Result<Vec<RemoteEntry>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.trim_end_matches('/').to_string()];
+    while let Some(dir) = stack.pop() {
+        let Ok(children) = ftp_list_entries(f, &dir) else { continue };
+        for (name, is_dir) in children {
+            let full = ftp_join(&dir, &name);
+            let rel = full
+                .strip_prefix(root.trim_end_matches('/'))
+                .unwrap_or(&full)
+                .trim_start_matches('/')
+                .to_string();
+            if wildcard_match(mask, &name) {
+                out.push(RemoteEntry {
+                    name: rel,
+                    is_dir,
+                    size: 0,
+                    modified: None,
+                    permissions: None,
+                });
+            }
+            if is_dir {
+                stack.push(full);
             }
         }
     }
