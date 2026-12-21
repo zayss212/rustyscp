@@ -260,6 +260,8 @@ pub fn load_sites() -> Vec<Site> {
             "FTP" => Protocol::Ftp,
             "FTPS" => Protocol::Ftps,
             "SCP" => Protocol::Scp,
+            "WEBDAV" => Protocol::Webdav,
+            "WEBDAVS" => Protocol::Webdavs,
             _ => Protocol::Sftp,
         };
         let port = get("PortNumber").parse().unwrap_or_else(|_| protocol.default_port());
@@ -388,6 +390,8 @@ pub fn import_winscp_ini(path: &std::path::Path) -> Result<Vec<Site>, String> {
             "FTP" => Protocol::Ftp,
             "FTPS" => Protocol::Ftps,
             "SCP" => Protocol::Scp,
+            "WEBDAV" => Protocol::Webdav,
+            "WEBDAVS" => Protocol::Webdavs,
             "SFTP" | _ => Protocol::Sftp,
         };
         sites.push(Site {

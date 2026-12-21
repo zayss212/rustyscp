@@ -14,7 +14,7 @@
 // ============================================================
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -29,6 +29,8 @@ pub enum Protocol {
     Scp,
     Ftp,
     Ftps,
+    Webdav,
+    Webdavs,
 }
 
 impl Protocol {
@@ -38,6 +40,8 @@ impl Protocol {
             Protocol::Scp => "SCP",
             Protocol::Ftp => "FTP",
             Protocol::Ftps => "FTPS",
+            Protocol::Webdav => "WebDAV",
+            Protocol::Webdavs => "WebDAVS",
         }
     }
 
@@ -45,6 +49,8 @@ impl Protocol {
         match self {
             Protocol::Sftp | Protocol::Scp => 22,
             Protocol::Ftp | Protocol::Ftps => 21,
+            Protocol::Webdav => 80,
+            Protocol::Webdavs => 443,
         }
     }
 }
@@ -313,6 +319,7 @@ enum Conn {
     Sftp(Box<SftpConn>),
     Scp(Box<ScpConn>),
     Ftp(FtpConn),
+    Dav(Box<DavConn>),
 }
 
 fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: Receiver<bool>) {
@@ -320,6 +327,8 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
     let mut hostkey_rx = Some(hostkey_rx);
     // Kept for opening extra FTP control connections for transfers.
     let mut ftp_params: Option<ConnectParams> = None;
+    // Same for WebDAV transfers (each transfer reconnects via ureq).
+    let mut dav_params: Option<ConnectParams> = None;
     // Running transfers by id, for pause/resume/cancel from the queue UI.
     let mut ctls: HashMap<u64, TransferState> = HashMap::new();
 
@@ -333,7 +342,9 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     continue;
                 }
                 let is_ftp = matches!(params.protocol, Protocol::Ftp | Protocol::Ftps);
+                let is_dav = matches!(params.protocol, Protocol::Webdav | Protocol::Webdavs);
                 ftp_params = if is_ftp { Some(clone_connect_params(&params)) } else { None };
+                dav_params = if is_dav { Some(clone_connect_params(&params)) } else { None };
                 let _ = evt_tx.send(RemoteEvent::Log(format!(
                     "Connecting via {} to {}:{} ...",
                     params.protocol.label(),
@@ -387,6 +398,23 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             }
                         }
                     }
+                    Protocol::Webdav | Protocol::Webdavs => {
+                        match dav_connect(&params) {
+                            Ok(d) => {
+                                conn = Some(Conn::Dav(Box::new(d)));
+                                let _ = evt_tx.send(RemoteEvent::Connected {
+                                    cwd: "/".to_string(),
+                                    proto: params.protocol.label(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(RemoteEvent::ConnectFailed(format!(
+                                    "{} connect failed: {e}",
+                                    params.protocol.label()
+                                )));
+                            }
+                        }
+                    }
                 }
             }
             RemoteCmd::ListDir(path) => {
@@ -401,6 +429,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     Conn::Sftp(s) => sftp_list(s, &path),
                     Conn::Scp(s) => scp_list(s, &path),
                     Conn::Ftp(f) => ftp_list(f, &path),
+                    Conn::Dav(d) => dav_list(d, &path),
                 };
                 let _ = evt_tx.send(RemoteEvent::ListDir { path, result });
             }
@@ -434,6 +463,10 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             tag,
                             entries: Vec::new(),
                         });
+                    }
+                    Some(Conn::Dav(d)) => {
+                        let entries = dav_find(d, &path, &mask).unwrap_or_default();
+                        let _ = evt_tx.send(RemoteEvent::FindDone { tag, entries });
                     }
                     None => {
                         let _ = evt_tx.send(RemoteEvent::FindDone {
@@ -509,6 +542,19 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             });
                         }
                     }
+                    Some(Conn::Dav(_)) => {
+                        if let Some(params) = &dav_params {
+                            let params = clone_connect_params(params);
+                            let evt = evt_tx.clone();
+                            thread::spawn(move || {
+                                let r = dav_transfer(&params, DavXfer::Download {
+                                    remote, local, is_dir, resume,
+                                    include, exclude, name: name.clone(),
+                                }, evt.clone(), xfer);
+                                let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
+                            });
+                        }
+                    }
                     None => {
                         let _ = evt_tx.send(RemoteEvent::TransferDone {
                             tid, name,
@@ -564,6 +610,26 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             });
                         }
                     }
+                    Some(Conn::Dav(_)) => {
+                        if let Some(params) = &dav_params {
+                            let params = clone_connect_params(params);
+                            let evt = evt_tx.clone();
+                            let kind = if is_dir {
+                                DavXfer::Upload {
+                                    local, remote_dir, is_dir, resume,
+                                    include, exclude, name: name.clone(),
+                                }
+                            } else {
+                                DavXfer::UploadTo {
+                                    local, remote, resume, name: name.clone(),
+                                }
+                            };
+                            thread::spawn(move || {
+                                let r = dav_transfer(&params, kind, evt.clone(), xfer);
+                                let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
+                            });
+                        }
+                    }
                     None => {
                         let _ = evt_tx.send(RemoteEvent::TransferDone {
                             tid, name,
@@ -608,6 +674,18 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             });
                         }
                     }
+                    Some(Conn::Dav(_)) => {
+                        if let Some(params) = &dav_params {
+                            let params = clone_connect_params(params);
+                            let evt = evt_tx.clone();
+                            thread::spawn(move || {
+                                let r = dav_transfer(&params, DavXfer::UploadTo {
+                                    local, remote, resume, name: name.clone(),
+                                }, evt.clone(), xfer);
+                                let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
+                            });
+                        }
+                    }
                     None => {
                         let _ = evt_tx.send(RemoteEvent::TransferDone {
                             tid, name,
@@ -629,6 +707,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             .await
                     }),
                     Some(Conn::Ftp(f)) => ftp_read_file(f, &remote),
+                    Some(Conn::Dav(d)) => dav_read_file(d, &remote),
                     None => Err("Not connected".into()),
                 };
                 let _ = evt_tx.send(RemoteEvent::FileContent { remote, result });
@@ -678,6 +757,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
             RemoteCmd::Disconnect => {
                 conn = None;
                 ftp_params = None;
+                dav_params = None;
                 ctls.clear();
                 let _ = evt_tx.send(RemoteEvent::Closed);
             }
@@ -2439,6 +2519,9 @@ fn remote_mkdir(c: &mut Conn, path: &str) -> Result<(), String> {
             scp_exec_text(&s.handle, &format!("mkdir -p -- {}", scp_quote(path))).await.map(|_| ())
         });
     }
+    if let Conn::Dav(d) = c {
+        return dav_mkdir_p(d, path);
+    }
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(());
@@ -2470,7 +2553,7 @@ fn remote_mkdir(c: &mut Conn, path: &str) -> Result<(), String> {
                     let _ = f.mkdir(&target);
                 }
             },
-            Conn::Scp(_) => {}
+            Conn::Scp(_) | Conn::Dav(_) => {}
         }
     }
     Ok(())
@@ -2496,6 +2579,7 @@ fn remote_rename(c: &mut Conn, from: &str, to: &str) -> Result<(), String> {
             FtpConn::Plain(f) => f.rename(from, to).map(|_| ()).map_err(|e| e.to_string()),
             FtpConn::Tls(f) => f.rename(from, to).map(|_| ()).map_err(|e| e.to_string()),
         },
+        Conn::Dav(d) => dav_rename(d, from, to),
     }
 }
 
@@ -2518,6 +2602,13 @@ fn remote_remove(c: &mut Conn, path: &str, is_dir: bool) -> Result<(), String> {
             })
         }
         Conn::Ftp(f) => ftp_remove_recursive(f, path, is_dir),
+        Conn::Dav(d) => {
+            if is_dir {
+                dav_remove_recursive(d, path)
+            } else {
+                dav_delete_one(d, path)
+            }
+        }
     }
 }
 
@@ -2817,6 +2908,7 @@ fn remote_stat(c: &mut Conn, path: &str) -> Result<RemoteEntry, String> {
                 permissions: None,
             })
         }
+        Conn::Dav(d) => dav_stat(d, path),
     }
 }
 
@@ -2854,5 +2946,794 @@ fn remote_chmod(c: &mut Conn, path: &str, mode: u32) -> Result<(), String> {
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
         },
+        Conn::Dav(_) => Err("Permissions are not supported over WebDAV".into()),
+    }
+}
+
+// ---------------- WebDAV (HTTP / HTTPS) ----------------
+
+/// WebDAV connection: a base URL plus optional Basic auth header.
+/// Paths inside the session are DAV paths ("/dir/file"), mapped onto
+/// URLs under `base`.
+struct DavConn {
+    /// scheme://host[:port][/base-path], no trailing slash.
+    base: String,
+    /// Path portion of `base` (e.g. "/dav"), used to map hrefs back.
+    base_path: String,
+    /// Value for the Authorization header ("Basic ..."), empty if none.
+    auth: String,
+}
+
+/// Percent-encodes a URL path, preserving '/' separators.
+fn dav_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn dav_decode_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn dav_url(conn: &DavConn, path: &str) -> String {
+    let p = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    format!("{}{}", conn.base, dav_encode_path(&p))
+}
+
+fn dav_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn dav_err(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(c) => format!("HTTP {c}"),
+        other => other.to_string(),
+    }
+}
+
+/// Builds an http::Request for `agent.run` (needed for WebDAV methods
+/// like PROPFIND/MKCOL/MOVE that have no typed ureq helper).
+fn dav_build_request<'a>(
+    conn: &'a DavConn,
+    method: &str,
+    url: &str,
+    body: Option<&'a [u8]>,
+    headers: &[(&str, &str)],
+) -> Result<ureq::http::Request<&'a [u8]>, String> {
+    let mut rb = ureq::http::Request::builder().method(method).uri(url);
+    if !conn.auth.is_empty() {
+        rb = rb.header("Authorization", conn.auth.as_str());
+    }
+    for (k, v) in headers {
+        rb = rb.header(*k, *v);
+    }
+    let b: &[u8] = body.unwrap_or(&[]);
+    rb.body(b).map_err(|e| format!("{method} {url}: {e}"))
+}
+
+/// One WebDAV request; returns (status, body). The body read is capped
+/// at 512 MiB — plenty for PROPFIND listings.
+fn dav_request(
+    conn: &DavConn,
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), String> {
+    let agent = dav_agent();
+    let req = dav_build_request(conn, method, url, body, headers)?;
+    let resp = agent.run(req).map_err(dav_err)?;
+    let status = resp.status().as_u16();
+    let data = resp
+        .into_body()
+        .with_config()
+        .limit(512 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("{method} {url}: {e}"))?;
+    Ok((status, data))
+}
+
+const DAV_PROPFIND_BODY: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/></D:prop></D:propfind>"#;
+
+/// Parses an IMF-fixdate ("Sun, 06 Nov 1994 08:49:37 GMT"); the only
+/// HTTP-date form most WebDAV servers emit for getlastmodified.
+fn parse_http_date(s: &str) -> Option<u64> {
+    // "Sun, 06 Nov 1994 08:49:37 GMT" -> day name, day, month, year, time
+    let s = s.trim();
+    let s = s.split_once(',').map(|(_, r)| r.trim()).unwrap_or(s);
+    let mut it = s.split_whitespace();
+    let day: u32 = it.next()?.parse().ok()?;
+    let mon = it.next()?;
+    let year: i64 = it.next()?.parse().ok()?;
+    let time = it.next()?;
+    let month = match mon {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let mut tp = time.split(':');
+    let hh: u64 = tp.next()?.parse().ok()?;
+    let mm: u64 = tp.next()?.parse().ok()?;
+    let ss: u64 = tp.next()?.parse().ok()?;
+    // Days since epoch via civil-from-days algorithm (Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days * 86400 + (hh * 3600 + mm * 60 + ss) as i64) as u64)
+}
+
+/// Converts a multistatus href back into a session path, or None when
+/// the href points outside the DAV base.
+fn dav_href_to_path(conn: &DavConn, href: &str) -> Option<String> {
+    // Strip scheme://authority when the href is an absolute URL.
+    let raw = if let Some(i) = href.find("://") {
+        let rest = &href[i + 3..];
+        rest[rest.find('/')?..].to_string()
+    } else {
+        href.to_string()
+    };
+    // Strip the query string if present.
+    let raw = raw.split('?').next().unwrap_or(&raw);
+    let decoded = dav_decode_path(raw);
+    let stripped = if conn.base_path.is_empty() {
+        decoded.as_str()
+    } else {
+        decoded
+            .strip_prefix(&conn.base_path)
+            .or_else(|| decoded.strip_prefix(&format!("{}/", conn.base_path.trim_end_matches('/'))))
+            .unwrap_or("")
+    };
+    if conn.base_path.is_empty() && stripped.is_empty() && decoded != "/" {
+        return None;
+    }
+    let mut p = stripped.to_string();
+    if !p.starts_with('/') {
+        p.insert(0, '/');
+    }
+    Some(p.trim_end_matches('/').to_string())
+}
+
+struct DavEntry {
+    path: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<u64>,
+}
+
+/// Parses a multistatus body into DAV entries with session paths.
+fn dav_parse_multistatus(conn: &DavConn, xml: &[u8]) -> Result<Vec<DavEntry>, String> {
+    use quick_xml::events::Event;
+    let text = String::from_utf8_lossy(xml);
+    let mut reader = quick_xml::Reader::from_str(&text);
+    reader.config_mut().trim_text(true);
+    let mut out = Vec::new();
+    // Per-response state.
+    let mut in_response = false;
+    let mut href = String::new();
+    let mut in_href = false;
+    let mut is_dir = false;
+    let mut size = 0u64;
+    let mut modified = None;
+    let mut field = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
+                match local.as_str() {
+                    "response" => {
+                        in_response = true;
+                        href.clear();
+                        is_dir = false;
+                        size = 0;
+                        modified = None;
+                    }
+                    "href" if in_response => in_href = true,
+                    "collection" => {
+                        if in_response {
+                            is_dir = true;
+                        }
+                    }
+                    "getcontentlength" | "getlastmodified" | "displayname" => {
+                        if in_response {
+                            field = local;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let local = name.rsplit(':').next().unwrap_or(&name);
+                if local == "collection" && in_response {
+                    is_dir = true;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let local = name.rsplit(':').next().unwrap_or(&name);
+                match local {
+                    "response" if in_response => {
+                        in_response = false;
+                        if let Some(path) = dav_href_to_path(conn, href.trim()) {
+                            out.push(DavEntry { path, is_dir, size, modified });
+                        }
+                    }
+                    "href" => in_href = false,
+                    "getcontentlength" | "getlastmodified" | "displayname" => field.clear(),
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let t = e.decode().map_err(|err| err.to_string())?;
+                if in_href {
+                    href.push_str(&t);
+                } else if in_response && !field.is_empty() {
+                    match field.as_str() {
+                        "getcontentlength" => {
+                            if let Ok(v) = t.trim().parse::<u64>() {
+                                size = v;
+                            }
+                        }
+                        "getlastmodified" => {
+                            modified = parse_http_date(t.trim());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if in_href {
+                    href.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XML parse: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(out)
+}
+
+/// PROPFIND on a DAV path; `depth` is "0", "1" or "infinity".
+fn dav_propfind(conn: &DavConn, path: &str, depth: &str) -> Result<Vec<DavEntry>, String> {
+    let (status, data) = dav_request(
+        conn,
+        "PROPFIND",
+        &dav_url(conn, path),
+        Some(DAV_PROPFIND_BODY),
+        &[
+            ("Depth", depth),
+            ("Content-Type", "application/xml; charset=utf-8"),
+        ],
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("PROPFIND {path}: HTTP {status}"));
+    }
+    dav_parse_multistatus(conn, &data)
+}
+
+fn dav_entry_name(path: &str) -> String {
+    PathBuf::from(path.trim_end_matches('/'))
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn dav_connect(p: &ConnectParams) -> Result<DavConn, String> {
+    let (scheme, default_port) = match p.protocol {
+        Protocol::Webdav => ("http", 80u16),
+        Protocol::Webdavs => ("https", 443u16),
+        _ => return Err("not a WebDAV protocol".into()),
+    };
+    // The host field may carry a base path ("example.com/dav").
+    let (hostname, base_path) = match p.host.find('/') {
+        Some(i) => (&p.host[..i], p.host[i..].trim_end_matches('/').to_string()),
+        None => (p.host.as_str(), String::new()),
+    };
+    let port = if p.port == default_port {
+        String::new()
+    } else {
+        format!(":{}", p.port)
+    };
+    let base = format!("{scheme}://{hostname}{port}{base_path}");
+    let password = match &p.auth {
+        AuthMethod::Password(pw) => pw.clone(),
+        AuthMethod::PrivateKey { .. } => {
+            return Err("WebDAV only supports password authentication".into())
+        }
+    };
+    let auth = if password.is_empty() && p.user.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Basic {}",
+            base64_encode(format!("{}:{}", p.user, password).as_bytes())
+        )
+    };
+    let conn = DavConn { base, base_path, auth };
+    // Validate credentials/connectivity with a depth-0 PROPFIND.
+    dav_propfind(&conn, "/", "0").map_err(|e| format!("WebDAV connect: {e}"))?;
+    Ok(conn)
+}
+
+/// Directory listing for the remote pane (children of `path`).
+fn dav_list(conn: &DavConn, path: &str) -> Result<Vec<RemoteEntry>, String> {
+    let norm = if path.is_empty() { "/".to_string() } else { path.to_string() };
+    let entries = dav_propfind(conn, &norm, "1")?;
+    let self_path = norm.trim_end_matches('/').to_string();
+    let mut out = Vec::new();
+    for e in entries {
+        if e.path == self_path || e.path == norm {
+            continue; // the collection itself
+        }
+        // Only direct children belong in a listing.
+        let parent = remote_parent(&e.path);
+        if parent.trim_end_matches('/') != self_path.trim_end_matches('/') {
+            continue;
+        }
+        out.push(RemoteEntry {
+            name: dav_entry_name(&e.path),
+            is_dir: e.is_dir,
+            size: e.size,
+            modified: e.modified,
+            permissions: None,
+        });
+    }
+    Ok(out)
+}
+
+fn dav_stat(conn: &DavConn, path: &str) -> Result<RemoteEntry, String> {
+    let norm = if path.is_empty() { "/".to_string() } else { path.to_string() };
+    let entries = dav_propfind(conn, &norm, "0")?;
+    let mut it = entries.into_iter();
+    let e = match it.find(|e| e.path.trim_end_matches('/') == norm.trim_end_matches('/')) {
+        Some(e) => e,
+        None => it.next().ok_or_else(|| format!("stat {path}: empty response"))?,
+    };
+    Ok(RemoteEntry {
+        name: dav_entry_name(&e.path),
+        is_dir: e.is_dir,
+        size: e.size,
+        modified: e.modified,
+        permissions: None,
+    })
+}
+
+/// Recursive MKCOL creating every missing segment (mkdir -p).
+fn dav_mkdir_p(conn: &DavConn, path: &str) -> Result<(), String> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut cur = String::new();
+    for seg in trimmed.split('/') {
+        cur.push('/');
+        cur.push_str(seg);
+        let (status, _) = dav_request(conn, "MKCOL", &dav_url(conn, &cur), None, &[])?;
+        if (200..300).contains(&status) || status == 405 {
+            continue; // created, or already exists
+        }
+        return Err(format!("MKCOL {cur}: HTTP {status}"));
+    }
+    Ok(())
+}
+
+/// DELETE of one path; directories must be empty (caller recurses).
+fn dav_delete_one(conn: &DavConn, path: &str) -> Result<(), String> {
+    let (status, _) = dav_request(conn, "DELETE", &dav_url(conn, path), None, &[])?;
+    if !(200..300).contains(&status) && status != 404 {
+        return Err(format!("DELETE {path}: HTTP {status}"));
+    }
+    Ok(())
+}
+
+/// Recursive delete: children first (deepest paths first), then self.
+fn dav_remove_recursive(conn: &DavConn, path: &str) -> Result<(), String> {
+    let entries = dav_propfind(conn, path, "infinity").unwrap_or_default();
+    let mut children: Vec<String> = entries
+        .into_iter()
+        .map(|e| e.path)
+        .filter(|p| p.trim_end_matches('/') != path.trim_end_matches('/'))
+        .collect();
+    // Deepest first so directories empty out before their parents.
+    children.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+    for child in children {
+        dav_delete_one(conn, &child)?;
+    }
+    dav_delete_one(conn, path)
+}
+
+fn dav_rename(conn: &DavConn, from: &str, to: &str) -> Result<(), String> {
+    let dest = dav_url(conn, to);
+    let (status, _) = dav_request(
+        conn,
+        "MOVE",
+        &dav_url(conn, from),
+        None,
+        &[("Destination", dest.as_str()), ("Overwrite", "T")],
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("MOVE {from} -> {to}: HTTP {status}"));
+    }
+    Ok(())
+}
+
+fn dav_copy(conn: &DavConn, from: &str, to: &str) -> Result<(), String> {
+    let dest = dav_url(conn, to);
+    let (status, _) = dav_request(
+        conn,
+        "COPY",
+        &dav_url(conn, from),
+        None,
+        &[("Destination", dest.as_str()), ("Overwrite", "T")],
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("COPY {from} -> {to}: HTTP {status}"));
+    }
+    Ok(())
+}
+
+/// GET a remote file into memory (internal editor).
+fn dav_read_file(conn: &DavConn, remote: &str) -> Result<Vec<u8>, String> {
+    let (status, data) = dav_request(conn, "GET", &dav_url(conn, remote), None, &[])?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GET {remote}: HTTP {status}"));
+    }
+    Ok(data)
+}
+
+/// Recursive name search under `root`; names are root-relative like
+/// the other backends.
+fn dav_find(conn: &DavConn, root: &str, mask: &str) -> Result<Vec<RemoteEntry>, String> {
+    let norm = if root.is_empty() { "/".to_string() } else { root.to_string() };
+    let entries = dav_propfind(conn, &norm, "infinity")?;
+    let base = norm.trim_end_matches('/');
+    let mut out = Vec::new();
+    for e in entries {
+        if e.path.trim_end_matches('/') == base {
+            continue;
+        }
+        let name = dav_entry_name(&e.path);
+        if wildcard_match(mask, &name) {
+            let rel = e
+                .path
+                .strip_prefix(base)
+                .unwrap_or(&e.path)
+                .trim_start_matches('/')
+                .to_string();
+            out.push(RemoteEntry {
+                name: rel,
+                is_dir: e.is_dir,
+                size: e.size,
+                modified: e.modified,
+                permissions: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+// ----- Transfers -----
+
+fn dav_progress(evt: &Sender<RemoteEvent>, xfer: &XferCtl, name: &str, done: u64, total: u64) {
+    let _ = evt.send(RemoteEvent::TransferProgress {
+        tid: xfer.tid,
+        name: name.to_string(),
+        done,
+        total,
+    });
+}
+
+/// Downloads one remote file; `resume` appends when the server honors Range.
+fn dav_download_file(
+    conn: &DavConn,
+    remote: &str,
+    local: &Path,
+    display: &str,
+    resume: bool,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+) -> Result<(), String> {
+    let mut offset = 0u64;
+    let mut append = false;
+    if resume {
+        if let Ok(meta) = std::fs::metadata(local) {
+            offset = meta.len();
+            append = offset > 0;
+        }
+    }
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    if append {
+        headers.push(("Range", format!("bytes={offset}-")));
+    }
+    let hdr_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let agent = dav_agent();
+    let req = dav_build_request(conn, "GET", &dav_url(conn, remote), None, &hdr_refs)?;
+    let resp = agent.run(req).map_err(dav_err)?;
+    let status = resp.status().as_u16();
+    let total = resp
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        + offset;
+    if status == 200 && append {
+        // Server ignored Range: restart from scratch.
+        offset = 0;
+        append = false;
+    }
+    if !(status == 200 || status == 206) {
+        return Err(format!("GET {remote}: HTTP {status}"));
+    }
+    let mut out = if append {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(local)
+            .map_err(|e| format!("open {}: {e}", local.display()))?
+    } else {
+        std::fs::File::create(local).map_err(|e| format!("create {}: {e}", local.display()))?
+    };
+    use std::io::{Read, Write};
+    let mut reader = resp.into_body().into_reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = offset;
+    loop {
+        ctl_checkpoint(&xfer.state)?;
+        let n = reader.read(&mut buf).map_err(|e| format!("read {remote}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("write {}: {e}", local.display()))?;
+        done += n as u64;
+        dav_progress(evt, xfer, display, done, total);
+    }
+    out.flush().ok();
+    Ok(())
+}
+
+/// Uploads one local file to an exact remote path (PUT), streamed
+/// from disk so large files do not have to fit in memory.
+fn dav_upload_file(
+    conn: &DavConn,
+    local: &Path,
+    remote: &str,
+    display: &str,
+    resume: bool,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+) -> Result<(), String> {
+    let meta = std::fs::metadata(local).map_err(|e| format!("stat {}: {e}", local.display()))?;
+    let total = meta.len();
+    // WebDAV PUT cannot append; "resume" only skips when sizes already match.
+    if resume {
+        if let Ok(e) = dav_stat(conn, remote) {
+            if !e.is_dir && e.size == total {
+                dav_progress(evt, xfer, display, total, total);
+                return Ok(());
+            }
+        }
+    }
+    let agent = dav_agent();
+    let file = std::fs::File::open(local).map_err(|e| format!("open {}: {e}", local.display()))?;
+    let mut rb = ureq::http::Request::builder()
+        .method("PUT")
+        .uri(dav_url(conn, remote))
+        .header("Content-Type", "application/octet-stream");
+    if !conn.auth.is_empty() {
+        rb = rb.header("Authorization", conn.auth.as_str());
+    }
+    let req = rb.body(file).map_err(|e| format!("PUT {remote}: {e}"))?;
+    let resp = agent.run(req).map_err(dav_err)?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("PUT {remote}: HTTP {status}"));
+    }
+    let _ = resp.into_body().read_to_vec();
+    dav_progress(evt, xfer, display, total, total);
+    Ok(())
+}
+
+/// Recursive download of a remote directory (PROPFIND depth infinity).
+fn dav_download_dir(
+    conn: &DavConn,
+    remote_dir: &str,
+    local_dir: &Path,
+    rel_prefix: &str,
+    resume: bool,
+    include: &str,
+    exclude: &str,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+) -> Result<(), String> {
+    let entries = dav_propfind(conn, remote_dir, "infinity")?;
+    let root = remote_dir.trim_end_matches('/');
+    // Create local dirs for every collection first.
+    for e in &entries {
+        if !e.is_dir || e.path.trim_end_matches('/') == root {
+            continue;
+        }
+        let rel = e
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&e.path)
+            .trim_start_matches('/');
+        let dest = local_dir.join(rel);
+        std::fs::create_dir_all(&dest).map_err(|err| format!("mkdir {}: {err}", dest.display()))?;
+    }
+    for e in entries {
+        ctl_checkpoint(&xfer.state)?;
+        if e.is_dir || e.path.trim_end_matches('/') == root {
+            continue;
+        }
+        let name = dav_entry_name(&e.path);
+        if !file_mask_ok(include, exclude, &name) {
+            continue;
+        }
+        let rel = e
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&e.path)
+            .trim_start_matches('/');
+        let display = join_rel(rel_prefix, rel);
+        let dest = local_dir.join(rel);
+        dav_download_file(conn, &e.path, &dest, &display, resume, evt, xfer)?;
+    }
+    Ok(())
+}
+
+/// Recursive upload of a local directory (walk + MKCOL + PUT).
+fn dav_upload_dir(
+    conn: &DavConn,
+    local_dir: &Path,
+    remote_dir: &str,
+    rel_prefix: &str,
+    resume: bool,
+    include: &str,
+    exclude: &str,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+) -> Result<(), String> {
+    // Collect relative dir paths (for MKCOL) and file paths.
+    fn collect(dir: &Path, base: &Path, dirs: &mut Vec<PathBuf>, files: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p.strip_prefix(base).unwrap_or(&p).to_path_buf());
+                    collect(&p, base, dirs, files);
+                } else {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    collect(local_dir, local_dir, &mut dirs, &mut files);
+    dirs.sort();
+    for d in &dirs {
+        ctl_checkpoint(&xfer.state)?;
+        let rel = d.to_string_lossy().replace('\\', "/");
+        dav_mkdir_p(conn, &join_remote(remote_dir, &rel))?;
+    }
+    for f in files {
+        ctl_checkpoint(&xfer.state)?;
+        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if !file_mask_ok(include, exclude, &name) {
+            continue;
+        }
+        let rel = f
+            .strip_prefix(local_dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let display = join_rel(rel_prefix, &rel);
+        let remote = join_remote(remote_dir, &rel);
+        dav_upload_file(conn, &f, &remote, &display, resume, evt, xfer)?;
+    }
+    Ok(())
+}
+
+/// Transfer descriptor passed to `dav_transfer` (owned: transfers run
+/// on their own threads).
+pub enum DavXfer {
+    Download {
+        remote: String,
+        local: PathBuf,
+        is_dir: bool,
+        resume: bool,
+        include: String,
+        exclude: String,
+        name: String,
+    },
+    Upload {
+        local: PathBuf,
+        remote_dir: String,
+        is_dir: bool,
+        resume: bool,
+        include: String,
+        exclude: String,
+        name: String,
+    },
+    UploadTo {
+        local: PathBuf,
+        remote: String,
+        resume: bool,
+        name: String,
+    },
+}
+
+/// Synchronous entry point for transfer worker threads.
+pub fn dav_transfer(
+    p: &ConnectParams,
+    xfer_kind: DavXfer,
+    evt: Sender<RemoteEvent>,
+    xfer: XferCtl,
+) -> Result<(), String> {
+    let conn = dav_connect(p)?;
+    match xfer_kind {
+        DavXfer::Download { remote, local, is_dir, resume, include, exclude, name } => {
+            if is_dir {
+                let dest = local.join(&name);
+                std::fs::create_dir_all(&dest).map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
+                dav_download_dir(&conn, &remote, &dest, &name, resume, &include, &exclude, &evt, &xfer)
+            } else {
+                dav_download_file(&conn, &remote, &local, &name, resume, &evt, &xfer)
+            }
+        }
+        DavXfer::Upload { local, remote_dir, is_dir, resume, include, exclude, name } => {
+            let remote = join_remote(&remote_dir, &name);
+            if is_dir {
+                dav_mkdir_p(&conn, &remote)?;
+                dav_upload_dir(&conn, &local, &remote, &name, resume, &include, &exclude, &evt, &xfer)
+            } else {
+                dav_upload_file(&conn, &local, &remote, &name, resume, &evt, &xfer)
+            }
+        }
+        DavXfer::UploadTo { local, remote, resume, name } => {
+            dav_upload_file(&conn, &local, &remote, &name, resume, &evt, &xfer)
+        }
     }
 }
