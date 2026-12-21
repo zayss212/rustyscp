@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
     Sftp,
+    Scp,
     Ftp,
     Ftps,
 }
@@ -34,6 +35,7 @@ impl Protocol {
     pub fn label(self) -> &'static str {
         match self {
             Protocol::Sftp => "SFTP",
+            Protocol::Scp => "SCP",
             Protocol::Ftp => "FTP",
             Protocol::Ftps => "FTPS",
         }
@@ -41,7 +43,7 @@ impl Protocol {
 
     pub fn default_port(self) -> u16 {
         match self {
-            Protocol::Sftp => 22,
+            Protocol::Sftp | Protocol::Scp => 22,
             Protocol::Ftp | Protocol::Ftps => 21,
         }
     }
@@ -285,8 +287,14 @@ enum FtpConn {
     Tls(suppaftp::NativeTlsFtpStream),
 }
 
+struct ScpConn {
+    rt: tokio::runtime::Runtime,
+    handle: Arc<RusshHandle>,
+}
+
 enum Conn {
     Sftp(Box<SftpConn>),
+    Scp(Box<ScpConn>),
     Ftp(FtpConn),
 }
 
@@ -316,20 +324,28 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     params.port
                 )));
                 match params.protocol {
-                    Protocol::Sftp => {
+                    Protocol::Sftp | Protocol::Scp => {
                         let hk_rx = hostkey_rx.take().unwrap_or_else(|| channel().1);
-                        match sftp_connect(&params, hk_rx, evt_tx.clone()) {
+                        let res = if params.protocol == Protocol::Sftp {
+                            sftp_connect(&params, hk_rx, evt_tx.clone())
+                                .map(|c| Conn::Sftp(Box::new(c)))
+                        } else {
+                            scp_connect(&params, hk_rx, evt_tx.clone())
+                                .map(|c| Conn::Scp(Box::new(c)))
+                        };
+                        match res {
                             Ok(c) => {
-                                conn = Some(Conn::Sftp(Box::new(c)));
+                                conn = Some(c);
                                 let cwd = sftp_cwd(&conn);
                                 let _ = evt_tx.send(RemoteEvent::Connected {
                                     cwd,
-                                    proto: Protocol::Sftp.label(),
+                                    proto: params.protocol.label(),
                                 });
                             }
                             Err(e) => {
                                 let _ = evt_tx.send(RemoteEvent::ConnectFailed(format!(
-                                    "SFTP connect failed: {e}"
+                                    "{} connect failed: {e}",
+                                    params.protocol.label()
                                 )));
                             }
                         }
@@ -366,6 +382,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                 };
                 let result = match c {
                     Conn::Sftp(s) => sftp_list(s, &path),
+                    Conn::Scp(s) => scp_list(s, &path),
                     Conn::Ftp(f) => ftp_list(f, &path),
                 };
                 let _ = evt_tx.send(RemoteEvent::ListDir { path, result });
@@ -394,6 +411,12 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     Some(Conn::Ftp(f)) => {
                         let entries = ftp_find(f, &path, &mask).unwrap_or_default();
                         let _ = evt_tx.send(RemoteEvent::FindDone { tag, entries });
+                    }
+                    Some(Conn::Scp(_)) => {
+                        let _ = evt_tx.send(RemoteEvent::FindDone {
+                            tag,
+                            entries: Vec::new(),
+                        });
                     }
                     None => {
                         let _ = evt_tx.send(RemoteEvent::FindDone {
@@ -448,6 +471,14 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
                         });
                     }
+                    Some(Conn::Scp(s)) => {
+                        let handle = Arc::clone(&s.handle);
+                        let evt = evt_tx.clone();
+                        s.rt.spawn(async move {
+                            let r = scp_download(&handle, &remote, &local, &name, is_dir, &evt, &xfer, &include, &exclude).await;
+                            let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
+                        });
+                    }
                     Some(Conn::Ftp(_)) => {
                         if let Some(params) = &ftp_params {
                             let params = clone_connect_params(params);
@@ -492,6 +523,17 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
                         });
                     }
+                    Some(Conn::Scp(s)) => {
+                        let handle = Arc::clone(&s.handle);
+                        let evt = evt_tx.clone();
+                        // Directories target the parent dir: the D record
+                        // carries `name` and creates remote_dir/name.
+                        let target = if is_dir { remote_dir.clone() } else { remote.clone() };
+                        s.rt.spawn(async move {
+                            let r = scp_upload(&handle, &local, &target, &name, is_dir, &evt, &xfer, &include, &exclude).await;
+                            let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
+                        });
+                    }
                     Some(Conn::Ftp(_)) => {
                         if let Some(params) = &ftp_params {
                             let params = clone_connect_params(params);
@@ -528,6 +570,14 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
                         });
                     }
+                    Some(Conn::Scp(s)) => {
+                        let handle = Arc::clone(&s.handle);
+                        let evt = evt_tx.clone();
+                        s.rt.spawn(async move {
+                            let r = scp_upload(&handle, &local, &remote, &name, false, &evt, &xfer, "", "").await;
+                            let _ = evt.send(RemoteEvent::TransferDone { tid, name, result: r });
+                        });
+                    }
                     Some(Conn::Ftp(_)) => {
                         if let Some(params) = &ftp_params {
                             let params = clone_connect_params(params);
@@ -557,6 +607,10 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             .await
                             .map_err(|e| format!("read {remote}: {e}"))
                     }),
+                    Some(Conn::Scp(s)) => s.rt.block_on(async {
+                        scp_exec_bytes(&s.handle, &format!("cat -- {}", scp_quote(&remote)))
+                            .await
+                    }),
                     Some(Conn::Ftp(f)) => ftp_read_file(f, &remote),
                     None => Err("Not connected".into()),
                 };
@@ -572,6 +626,28 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             let _ = evt.send(RemoteEvent::ExecDone {
                                 code: r.unwrap_or(-1),
                             });
+                        });
+                    }
+                    Some(Conn::Scp(s)) => {
+                        let handle = Arc::clone(&s.handle);
+                        let evt = evt_tx.clone();
+                        s.rt.spawn(async move {
+                            let r = scp_exec_text(&handle, &command).await
+                                .map(|out| {
+                                    let _ = evt.send(RemoteEvent::ExecOut {
+                                        text: out,
+                                        stderr: false,
+                                    });
+                                    0
+                                })
+                                .unwrap_or_else(|e| {
+                                    let _ = evt.send(RemoteEvent::ExecOut {
+                                        text: e,
+                                        stderr: true,
+                                    });
+                                    -1
+                                });
+                            let _ = evt.send(RemoteEvent::ExecDone { code: r });
                         });
                     }
                     _ => {
@@ -734,11 +810,21 @@ fn clone_connect_params(p: &ConnectParams) -> ConnectParams {
 
 // ---------------- SFTP ----------------
 
-fn sftp_connect(
+/// Opens an SSH session (connect + auth). When `want_sftp` is true an
+/// SFTP subsystem channel is also opened.
+fn ssh_connect(
     p: &ConnectParams,
     hostkey_rx: Receiver<bool>,
     evt_tx: Sender<RemoteEvent>,
-) -> Result<SftpConn, String> {
+    want_sftp: bool,
+) -> Result<
+    (
+        tokio::runtime::Runtime,
+        Arc<RusshHandle>,
+        Option<Arc<russh_sftp::client::SftpSession>>,
+    ),
+    String,
+> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -799,24 +885,48 @@ fn sftp_connect(
             return Err("Authentication failed".to_string());
         }
 
-        let channel = session
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("channel: {e}"))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| format!("sftp subsystem: {e}"))?;
-        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| format!("sftp init: {e}"))?;
+        let mut sftp = None;
+        if want_sftp {
+            let channel = session
+                .channel_open_session()
+                .await
+                .map_err(|e| format!("channel: {e}"))?;
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .map_err(|e| format!("sftp subsystem: {e}"))?;
+            let s = russh_sftp::client::SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|e| format!("sftp init: {e}"))?;
+            sftp = Some(Arc::new(s));
+        }
         Ok::<_, String>((session, sftp))
     })?;
+    Ok((rt, Arc::new(handle), sftp))
+}
+
+fn sftp_connect(
+    p: &ConnectParams,
+    hostkey_rx: Receiver<bool>,
+    evt_tx: Sender<RemoteEvent>,
+) -> Result<SftpConn, String> {
+    let (rt, handle, sftp) = ssh_connect(p, hostkey_rx, evt_tx, true)?;
     Ok(SftpConn {
         rt,
-        handle: Arc::new(handle),
-        sftp: Arc::new(sftp),
+        handle,
+        sftp: sftp.expect("sftp session"),
     })
+}
+
+/// SCP sessions reuse the SSH transport; each transfer opens its own
+/// `scp -f`/`scp -t` exec channel.
+fn scp_connect(
+    p: &ConnectParams,
+    hostkey_rx: Receiver<bool>,
+    evt_tx: Sender<RemoteEvent>,
+) -> Result<ScpConn, String> {
+    let (rt, handle, _) = ssh_connect(p, hostkey_rx, evt_tx, false)?;
+    Ok(ScpConn { rt, handle })
 }
 
 fn sftp_cwd(conn: &Option<Conn>) -> String {
@@ -1215,6 +1325,544 @@ async fn sftp_exec(
     Ok(exit_code)
 }
 
+// ---------------- SCP ----------------
+// SCP rides on top of SSH exec channels using the classic rcp/scr
+// protocol: the source sends C/D/T/E records, the sink answers each
+// record and each file payload with a single NUL byte.
+
+/// Shell-quotes a path for the remote `scp` command line.
+fn scp_quote(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// Like `scp_exec_text` but returns raw stdout bytes (binary safe).
+async fn scp_exec_bytes(handle: &RusshHandle, command: &str) -> Result<Vec<u8>, String> {
+    use russh::ChannelMsg;
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("channel: {e}"))?;
+    channel
+        .exec(true, command.as_bytes().to_vec())
+        .await
+        .map_err(|e| format!("exec: {e}"))?;
+    let mut out = Vec::new();
+    let mut code = -1i32;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => out.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => code = exit_status as i32,
+            ChannelMsg::Close => break,
+            ChannelMsg::Eof => {}
+            _ => {}
+        }
+    }
+    if code != 0 {
+        return Err(format!("{command}: exit code {code}"));
+    }
+    Ok(out)
+}
+
+/// Runs a command on an exec channel and returns stdout.
+/// Non-zero exit codes become errors.
+async fn scp_exec_text(handle: &RusshHandle, command: &str) -> Result<String, String> {
+    use russh::ChannelMsg;
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("channel: {e}"))?;
+    channel
+        .exec(true, command.as_bytes().to_vec())
+        .await
+        .map_err(|e| format!("exec: {e}"))?;
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut code = -1i32;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => out.push_str(&String::from_utf8_lossy(&data)),
+            ChannelMsg::ExtendedData { data, .. } => {
+                err.push_str(&String::from_utf8_lossy(&data))
+            }
+            ChannelMsg::ExitStatus { exit_status } => code = exit_status as i32,
+            ChannelMsg::Close => break,
+            ChannelMsg::Eof => {}
+            _ => {}
+        }
+    }
+    if code != 0 {
+        let detail = if err.trim().is_empty() {
+            format!("exit code {code}")
+        } else {
+            err.trim().to_string()
+        };
+        return Err(format!("{command}: {detail}"));
+    }
+    Ok(out)
+}
+
+/// Buffered reader over an SCP exec channel (sink side).
+struct ScpReader {
+    ch: russh::Channel<russh::client::Msg>,
+    buf: Vec<u8>,
+    pos: usize,
+    stderr: String,
+}
+
+impl ScpReader {
+    /// Refills `buf` when exhausted; returns remaining buffered bytes.
+    async fn fill(&mut self) -> Result<usize, String> {
+        if self.pos < self.buf.len() {
+            return Ok(self.buf.len() - self.pos);
+        }
+        self.buf.clear();
+        self.pos = 0;
+        loop {
+            match self.ch.wait().await {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    self.buf.extend_from_slice(&data);
+                    return Ok(self.buf.len());
+                }
+                Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                    self.stderr.push_str(&String::from_utf8_lossy(&data));
+                }
+                Some(russh::ChannelMsg::ExitStatus { .. })
+                | Some(russh::ChannelMsg::Close)
+                | None => return Ok(0),
+                Some(_) => {}
+            }
+        }
+    }
+
+    async fn byte(&mut self) -> Result<Option<u8>, String> {
+        if self.fill().await? == 0 {
+            return Ok(None);
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(Some(b))
+    }
+
+    /// Reads one protocol line (without the trailing '\n').
+    /// Returns None on channel EOF.
+    async fn read_line(&mut self) -> Result<Option<String>, String> {
+        let mut s = Vec::new();
+        loop {
+            match self.byte().await? {
+                None => {
+                    return Ok(if s.is_empty() {
+                        None
+                    } else {
+                        Some(String::from_utf8_lossy(&s).to_string())
+                    })
+                }
+                Some(b'\n') => return Ok(Some(String::from_utf8_lossy(&s).to_string())),
+                Some(b) => s.push(b),
+            }
+        }
+    }
+
+    async fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            if self.fill().await? == 0 {
+                return Err("connection closed mid-transfer".into());
+            }
+            let take = (n - out.len()).min(self.buf.len() - self.pos);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+        }
+        Ok(out)
+    }
+
+    /// Sends the NUL acknowledgement byte expected by the source.
+    async fn ack(&mut self) -> Result<(), String> {
+        self.ch
+            .data_bytes(vec![0u8])
+            .await
+            .map_err(|e| format!("scp ack: {e}"))
+    }
+}
+
+/// Parses `ls -la` output into remote entries (SCP has no native
+/// directory listing; this is the best-effort equivalent).
+fn parse_ls_l(out: &str) -> Vec<RemoteEntry> {
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with("total ") {
+            continue;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // perms links owner group size month day time/year name...
+        if f.len() < 9 {
+            continue;
+        }
+        let name = f[8..].join(" ");
+        if name == "." || name == ".." {
+            continue;
+        }
+        entries.push(RemoteEntry {
+            name,
+            is_dir: f[0].starts_with('d'),
+            size: f[4].parse().unwrap_or(0),
+            modified: None,
+            permissions: None,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries
+}
+
+fn scp_list(s: &ScpConn, path: &str) -> Result<Vec<RemoteEntry>, String> {
+    s.rt.block_on(async {
+        let out = scp_exec_text(&s.handle, &format!("ls -la -- {}", scp_quote(path))).await?;
+        Ok(parse_ls_l(&out))
+    })
+}
+
+/// Sink side of the SCP protocol: receives `scp -f` records into `local`.
+/// `rel` is the display prefix for progress events; `active` is false
+/// when an ancestor directory was excluded by the file masks (data is
+/// still consumed to stay in sync, but nothing is written).
+async fn scp_recv_dir(
+    rx: &mut ScpReader,
+    local: &std::path::Path,
+    rel: &str,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+    include: &str,
+    exclude: &str,
+    active: bool,
+    pending_mtime: &mut Option<u64>,
+) -> Result<(), String> {
+    loop {
+        ctl_checkpoint_async(&xfer.state).await?;
+        let Some(line) = rx.read_line().await? else { return Ok(()) };
+        let bytes = line.as_bytes();
+        match bytes.first().copied() {
+            Some(0x01) => {
+                // Non-fatal remote diagnostic; ignore.
+                continue;
+            }
+            Some(0x02) => return Err(format!("scp: {}", &line[1..])),
+            Some(b'E') => {
+                rx.ack().await?;
+                return Ok(());
+            }
+            Some(b'T') => {
+                // T<mtime.sec> <mtime.usec> <atime.sec> <atime.usec>
+                let mut it = line[1..].split_whitespace();
+                if let (Some(sec), _) = (it.next(), it.next()) {
+                    *pending_mtime = sec.parse::<u64>().ok();
+                }
+                rx.ack().await?;
+                continue;
+            }
+            Some(b'C') | Some(b'D') => {}
+            _ => return Err(format!("scp protocol error: {line}")),
+        }
+        // C<mode> <size> <name>  /  D<mode> 0 <name>
+        let is_dir_rec = bytes[0] == b'D';
+        let mut parts = line[1..].splitn(3, ' ');
+        let _mode = parts.next().unwrap_or("");
+        let size: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let name = parts.next().unwrap_or("").to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(format!("scp protocol error: bad name in {line}"));
+        }
+        if is_dir_rec {
+            rx.ack().await?;
+            let child_local = local.join(&name);
+            let child_rel = join_rel(rel, &name);
+            let child_active = active && !mask_any(exclude, &name);
+            let mt = pending_mtime.take();
+            if child_active {
+                std::fs::create_dir_all(&child_local)
+                    .map_err(|e| format!("mkdir {}: {e}", child_local.display()))?;
+            }
+            let _ = mt; // dir mtimes are not settable via std::fs
+            Box::pin(scp_recv_dir(
+                rx, &child_local, &child_rel, evt, xfer, include, exclude,
+                child_active, pending_mtime,
+            ))
+            .await?;
+        } else {
+            // Acknowledge the C record, then read `size` bytes + NUL.
+            rx.ack().await?;
+            let data = rx.read_exact(size as usize).await?;
+            // Consume the source's trailing NUL (its response() read).
+            let _ = rx.byte().await?;
+            let child_local = local.join(&name);
+            let child_rel = join_rel(rel, &name);
+            let mt = pending_mtime.take();
+            let write_ok = active && file_mask_ok(include, exclude, &name);
+            if write_ok {
+                if let Some(parent) = child_local.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&child_local, &data)
+                    .map_err(|e| format!("write {}: {e}", child_local.display()))?;
+                if let Some(mt) = mt {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&child_local) {
+                        let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mt));
+                    }
+                }
+                let _ = evt.send(RemoteEvent::TransferProgress {
+                    tid: xfer.tid,
+                    name: child_rel.clone(),
+                    done: size,
+                    total: size,
+                });
+            }
+            rx.ack().await?;
+        }
+    }
+}
+
+/// Downloads `remote` over SCP (`scp -f`). For directories `local` is
+/// the parent directory; for files it is the full destination path
+/// (the record name is used, matching scp semantics).
+async fn scp_download(
+    handle: &RusshHandle,
+    remote: &str,
+    local: &std::path::Path,
+    name: &str,
+    is_dir: bool,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+    include: &str,
+    exclude: &str,
+) -> Result<(), String> {
+    let mut cmd = String::from("scp -f");
+    if is_dir {
+        cmd.push_str(" -r");
+    }
+    cmd.push(' ');
+    cmd.push_str(&scp_quote(remote));
+    let ch = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("channel: {e}"))?;
+    ch.exec(true, cmd.into_bytes())
+        .await
+        .map_err(|e| format!("exec: {e}"))?;
+    let mut rx = ScpReader {
+        ch,
+        buf: Vec::new(),
+        pos: 0,
+        stderr: String::new(),
+    };
+    // The sink prologue: one NUL tells the source we are ready.
+    rx.ack().await?;
+    // The first record (D for dirs, C for files) carries the remote
+    // basename; it is joined onto the base directory we pass in.
+    let base = if is_dir {
+        local.to_path_buf()
+    } else {
+        local
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    };
+    let mut pending_mtime = None;
+    scp_recv_dir(
+        &mut rx, &base, "", evt, xfer, include, exclude, true, &mut pending_mtime,
+    )
+    .await?;
+    let _ = name;
+    Ok(())
+}
+
+/// Source side of the SCP protocol: sends local files to a remote
+/// `scp -t` sink. `entries` are (local path, remote name, is_dir);
+/// include/exclude masks are applied before sending each record.
+async fn scp_send_entries(
+    ch: &mut russh::Channel<russh::client::Msg>,
+    entries: &[(std::path::PathBuf, String, bool)],
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+    rel_prefix: &str,
+    include: &str,
+    exclude: &str,
+) -> Result<(), String> {
+    for (path, name, is_dir) in entries {
+        ctl_checkpoint_async(&xfer.state).await?;
+        if *is_dir {
+            if mask_any(exclude, name) {
+                continue;
+            }
+            ch.data_bytes(format!("D0755 0 {name}\n").into_bytes())
+                .await
+                .map_err(|e| format!("scp send: {e}"))?;
+            scp_response(ch).await?;
+            let children = scp_local_children(path)?;
+            let child_prefix = join_rel(rel_prefix, name);
+            Box::pin(scp_send_entries(
+                ch, &children, evt, xfer, &child_prefix, include, exclude,
+            ))
+            .await?;
+            ch.data_bytes(b"E\n".to_vec())
+                .await
+                .map_err(|e| format!("scp send: {e}"))?;
+            scp_response(ch).await?;
+        } else {
+            if !file_mask_ok(include, exclude, name) {
+                continue;
+            }
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            ch.data_bytes(format!("C0644 {size} {name}\n").into_bytes())
+                .await
+                .map_err(|e| format!("scp send: {e}"))?;
+            scp_response(ch).await?;
+            let mut f = std::fs::File::open(path)
+                .map_err(|e| format!("open {}: {e}", path.display()))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut done = 0u64;
+            let mut last_report = Instant::now();
+            loop {
+                ctl_checkpoint_async(&xfer.state).await?;
+                let n = std::io::Read::read(&mut f, &mut buf)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                ch.data_bytes(buf[..n].to_vec())
+                    .await
+                    .map_err(|e| format!("scp send: {e}"))?;
+                done += n as u64;
+                if last_report.elapsed() > Duration::from_millis(150) {
+                    last_report = Instant::now();
+                    let _ = evt.send(RemoteEvent::TransferProgress {
+                        tid: xfer.tid,
+                        name: join_rel(rel_prefix, name),
+                        done,
+                        total: size,
+                    });
+                }
+            }
+            ch.data_bytes(vec![0u8])
+                .await
+                .map_err(|e| format!("scp send: {e}"))?;
+            scp_response(ch).await?;
+            let _ = evt.send(RemoteEvent::TransferProgress {
+                tid: xfer.tid,
+                name: join_rel(rel_prefix, name),
+                done: size,
+                total: size,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reads one sink response byte: 0 = ok, 1 = error line follows,
+/// 2 = fatal. Mirrors scp.c response().
+async fn scp_response(
+    ch: &mut russh::Channel<russh::client::Msg>,
+) -> Result<(), String> {
+    use russh::ChannelMsg;
+    match ch.wait().await {
+        Some(ChannelMsg::Data { data }) if !data.is_empty() => {
+            let resp = data[0];
+            if resp == 0 {
+                return Ok(());
+            }
+            // Error/fatal: the rest of the line carries the message.
+            let mut msg = String::from_utf8_lossy(&data[1..]).to_string();
+            if resp == 1 || resp == 2 {
+                while let Some(m) = ch.wait().await {
+                    match m {
+                        ChannelMsg::Data { data } => {
+                            msg.push_str(&String::from_utf8_lossy(&data));
+                            if msg.contains('\n') {
+                                break;
+                            }
+                        }
+                        ChannelMsg::Close | ChannelMsg::Eof => break,
+                        _ => {}
+                    }
+                }
+            }
+            return Err(format!("scp: {}", msg.trim()));
+        }
+        Some(ChannelMsg::Close) | Some(ChannelMsg::Eof) | None => {
+            Err("scp: connection closed by remote".into())
+        }
+        Some(_) => Box::pin(scp_response(ch)).await,
+    }
+}
+
+/// Lists (path, name, is_dir) children of a local directory for SCP
+/// upload.
+fn scp_local_children(
+    dir: &std::path::Path,
+) -> Result<Vec<(std::path::PathBuf, String, bool)>, String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        out.push((entry.path(), name, is_dir));
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    Ok(out)
+}
+
+/// Uploads `local` over SCP (`scp -t`). For files `remote` is the exact
+/// target path; for directories `remote` is the parent directory and a
+/// top-level D record named `name` is sent (creating remote/name).
+async fn scp_upload(
+    handle: &RusshHandle,
+    local: &std::path::Path,
+    remote: &str,
+    name: &str,
+    is_dir: bool,
+    evt: &Sender<RemoteEvent>,
+    xfer: &XferCtl,
+    include: &str,
+    exclude: &str,
+) -> Result<(), String> {
+    let mut cmd = String::from("scp -t");
+    if is_dir {
+        cmd.push_str(" -r -d");
+    }
+    cmd.push(' ');
+    cmd.push_str(&scp_quote(remote));
+    let mut ch = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("channel: {e}"))?;
+    ch.exec(true, cmd.into_bytes())
+        .await
+        .map_err(|e| format!("exec: {e}"))?;
+    if is_dir {
+        // Top-level D record for the directory itself.
+        ch.data_bytes(format!("D0755 0 {name}\n").into_bytes())
+            .await
+            .map_err(|e| format!("scp send: {e}"))?;
+        scp_response(&mut ch).await?;
+        let children = scp_local_children(local)?;
+        scp_send_entries(&mut ch, &children, evt, xfer, name, include, exclude).await?;
+        ch.data_bytes(b"E\n".to_vec())
+            .await
+            .map_err(|e| format!("scp send: {e}"))?;
+        scp_response(&mut ch).await?;
+    } else {
+        let entries = vec![(local.to_path_buf(), name.to_string(), false)];
+        scp_send_entries(&mut ch, &entries, evt, xfer, "", include, exclude).await?;
+    }
+    Ok(())
+}
+
 // ---------------- FTP / FTPS ----------------
 
 fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
@@ -1599,6 +2247,11 @@ fn ftp_copy<R: std::io::Read, W: std::io::Write>(
 
 /// Creates `path` and every missing parent, like WinSCP's mkdir -p.
 fn remote_mkdir(c: &mut Conn, path: &str) -> Result<(), String> {
+    if let Conn::Scp(s) = c {
+        return s.rt.block_on(async {
+            scp_exec_text(&s.handle, &format!("mkdir -p -- {}", scp_quote(path))).await.map(|_| ())
+        });
+    }
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(());
@@ -1630,6 +2283,7 @@ fn remote_mkdir(c: &mut Conn, path: &str) -> Result<(), String> {
                     let _ = f.mkdir(&target);
                 }
             },
+            Conn::Scp(_) => {}
         }
     }
     Ok(())
@@ -1642,6 +2296,14 @@ fn remote_rename(c: &mut Conn, from: &str, to: &str) -> Result<(), String> {
                 .rename(from, to)
                 .await
                 .map_err(|e| format!("RENAME: {e}"))
+        }),
+        Conn::Scp(s) => s.rt.block_on(async {
+            scp_exec_text(
+                &s.handle,
+                &format!("mv -- {} {}", scp_quote(from), scp_quote(to)),
+            )
+            .await
+            .map(|_| ())
         }),
         Conn::Ftp(f) => match f {
             FtpConn::Plain(f) => f.rename(from, to).map(|_| ()).map_err(|e| e.to_string()),
@@ -1657,6 +2319,17 @@ fn remote_remove(c: &mut Conn, path: &str, is_dir: bool) -> Result<(), String> {
         Conn::Sftp(s) => s.rt.block_on(async {
             sftp_remove_recursive(&s.sftp, path, is_dir).await
         }),
+        Conn::Scp(s) => {
+            let flag = if is_dir { "-rf" } else { "-f" };
+            s.rt.block_on(async {
+                scp_exec_text(
+                    &s.handle,
+                    &format!("rm {flag} -- {}", scp_quote(path)),
+                )
+                .await
+                .map(|_| ())
+            })
+        }
         Conn::Ftp(f) => ftp_remove_recursive(f, path, is_dir),
     }
 }
@@ -1879,6 +2552,18 @@ fn remote_stat(c: &mut Conn, path: &str) -> Result<RemoteEntry, String> {
                 permissions: md.permissions,
             })
         }),
+        Conn::Scp(s) => s.rt.block_on(async {
+            let out = scp_exec_text(
+                &s.handle,
+                &format!("ls -ld -- {}", scp_quote(path)),
+            )
+            .await?;
+            let entries = parse_ls_l(&out);
+            entries
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("stat {path}: no output"))
+        }),
         Conn::Ftp(f) => {
             // FTP has no real stat; SIZE + MDTM + a LIST probe for the type.
             let name = PathBuf::from(path)
@@ -1963,6 +2648,14 @@ fn remote_chmod(c: &mut Conn, path: &str, mode: u32) -> Result<(), String> {
                 .set_metadata(path, md)
                 .await
                 .map_err(|e| format!("chmod {path}: {e}"))
+        }),
+        Conn::Scp(s) => s.rt.block_on(async {
+            scp_exec_text(
+                &s.handle,
+                &format!("chmod {mode:o} -- {}", scp_quote(path)),
+            )
+            .await
+            .map(|_| ())
         }),
         Conn::Ftp(f) => match f {
             FtpConn::Plain(f) => f

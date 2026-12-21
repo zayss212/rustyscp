@@ -1835,7 +1835,7 @@ impl RustyScpApp {
                         ui.end_row();
                         ui.label(self.t("session_dialog.protocol"));
                         ui.horizontal(|ui| {
-                            for p in [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps] {
+                            for p in [Protocol::Sftp, Protocol::Scp, Protocol::Ftp, Protocol::Ftps] {
                                 if ui
                                     .selectable_label(self.proto_sel == p, p.label())
                                     .clicked()
@@ -2320,7 +2320,7 @@ impl RustyScpApp {
                     ui.end_row();
                     ui.label(self.t("site_dialog.protocol"));
                     ui.horizontal(|ui| {
-                        for p in [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps] {
+                        for p in [Protocol::Sftp, Protocol::Scp, Protocol::Ftp, Protocol::Ftps] {
                             if ui.selectable_label(dlg.proto_sel == p, p.label()).clicked() {
                                 dlg.proto_sel = p;
                                 dlg.port_input = p.default_port().to_string();

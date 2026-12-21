@@ -197,6 +197,7 @@ pub fn load_sites() -> Vec<Site> {
         let protocol = match get("Protocol").to_uppercase().as_str() {
             "FTP" => Protocol::Ftp,
             "FTPS" => Protocol::Ftps,
+            "SCP" => Protocol::Scp,
             _ => Protocol::Sftp,
         };
         let port = get("PortNumber").parse().unwrap_or_else(|_| protocol.default_port());
@@ -299,7 +300,8 @@ pub fn import_winscp_ini(path: &std::path::Path) -> Result<Vec<Site>, String> {
         let protocol = match get("ProtocolName").to_uppercase().as_str() {
             "FTP" => Protocol::Ftp,
             "FTPS" => Protocol::Ftps,
-            "SCP" | "SFTP" | _ => Protocol::Sftp,
+            "SCP" => Protocol::Scp,
+            "SFTP" | _ => Protocol::Sftp,
         };
         sites.push(Site {
             name,
