@@ -9,6 +9,7 @@ use backend::{
 };
 use eframe::egui;
 use i18n::{Lang, tr, trf};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 // ============================================================
@@ -253,6 +254,16 @@ struct RustyScpApp {
     local_selected: Vec<String>,
     remote_selected: Vec<String>,
     active_transfers: Vec<ActiveTransfer>,
+    /// Recently finished transfers kept for the queue panel (retry/remove).
+    finished_transfers: Vec<FinishedTransfer>,
+    /// Transfer commands by tid, kept so finished items can be retried.
+    queued_cmds: HashMap<u64, RemoteCmd>,
+    next_tid: u64,
+    // Transfer settings (WinSCP "transfer settings" dialog)
+    xfer_dialog: bool,
+    xfer_resume: bool,
+    xfer_include: String,
+    xfer_exclude: String,
     op_dialog: Option<OpDialog>,
     path_edit: String,
     remote_edit: String,
@@ -357,9 +368,24 @@ enum AuthKind {
 }
 
 struct ActiveTransfer {
+    tid: u64,
+    /// Session that owns the transfer (for control commands).
+    sess: usize,
     name: String,
     done: u64,
     total: u64,
+    paused: bool,
+}
+
+/// A finished transfer kept in the queue panel; `cmd` can be resent
+/// (with resume enabled) by the Retry button.
+struct FinishedTransfer {
+    tid: u64,
+    sess: usize,
+    name: String,
+    ok: bool,
+    err: String,
+    cmd: RemoteCmd,
 }
 
 #[derive(Clone, Copy)]
@@ -484,6 +510,13 @@ impl RustyScpApp {
             local_selected: Vec::new(),
             remote_selected: Vec::new(),
             active_transfers: Vec::new(),
+            finished_transfers: Vec::new(),
+            queued_cmds: HashMap::new(),
+            next_tid: 1,
+            xfer_dialog: false,
+            xfer_resume: true,
+            xfer_include: String::new(),
+            xfer_exclude: String::new(),
             op_dialog: None,
             path_edit: String::new(),
             remote_edit: String::new(),
@@ -578,21 +611,63 @@ impl RustyScpApp {
                             Err(err) => self.log(self.tf("log.op_err", &[("description", &description), ("err", &err)])),
                         }
                     }
-                    RemoteEvent::TransferProgress { name, done, total } => {
+                    RemoteEvent::TransferProgress { tid, name, done, total } => {
                         if let Some(t) =
-                            self.active_transfers.iter_mut().find(|t| t.name == name)
+                            self.active_transfers.iter_mut().find(|t| t.tid == tid)
                         {
+                            t.name = name;
                             t.done = done;
                             t.total = total;
                         } else {
-                            self.active_transfers.push(ActiveTransfer { name, done, total });
+                            self.active_transfers.push(ActiveTransfer {
+                                tid,
+                                sess: self.active,
+                                name,
+                                done,
+                                total,
+                                paused: false,
+                            });
                         }
                     }
-                    RemoteEvent::TransferDone { name, result } => {
-                        self.active_transfers.retain(|t| t.name != name);
+                    RemoteEvent::TransferDone { tid, name, result } => {
+                        // Internal ops (editor save) use tid 0: log only.
+                        if tid == 0 {
+                            match result {
+                                Ok(()) => self.log(self.tf("log.transfer_done", &[("name", &name)])),
+                                Err(err) => self.log(self.tf("log.transfer_failed", &[("name", &name), ("err", &err)])),
+                            }
+                            self.active_transfers.retain(|t| t.tid != tid);
+                            continue;
+                        }
+                        let sess = self
+                            .active_transfers
+                            .iter()
+                            .find(|t| t.tid == tid)
+                            .map(|t| t.sess)
+                            .unwrap_or(self.active);
+                        self.active_transfers.retain(|t| t.tid != tid);
+                        let cmd = self
+                            .queued_cmds
+                            .remove(&tid)
+                            .unwrap_or(RemoteCmd::Disconnect);
                         match result {
-                            Ok(()) => self.log(self.tf("log.transfer_done", &[("name", &name)])),
-                            Err(err) => self.log(self.tf("log.transfer_failed", &[("name", &name), ("err", &err)])),
+                            Ok(()) => {
+                                self.log(self.tf("log.transfer_done", &[("name", &name)]));
+                                self.finished_transfers.push(FinishedTransfer {
+                                    tid, sess, name: name.clone(), ok: true,
+                                    err: String::new(), cmd,
+                                });
+                            }
+                            Err(err) => {
+                                self.log(self.tf("log.transfer_failed", &[("name", &name), ("err", &err)]));
+                                self.finished_transfers.push(FinishedTransfer {
+                                    tid, sess, name: name.clone(), ok: false,
+                                    err: err.clone(), cmd,
+                                });
+                            }
+                        }
+                        if self.finished_transfers.len() > 100 {
+                            self.finished_transfers.remove(0);
                         }
                     }
                     RemoteEvent::Log(msg) => self.log(msg),
@@ -772,6 +847,10 @@ impl RustyScpApp {
                     }
                     if ui.button(&self.t("commands_menu.synchronize")).clicked() {
                         self.open_sync_dialog();
+                        ui.close();
+                    }
+                    if ui.button(&self.t("xfer.settings")).clicked() {
+                        self.xfer_dialog = true;
                         ui.close();
                     }
                     ui.separator();
@@ -1017,7 +1096,11 @@ impl RustyScpApp {
                     } else {
                         format!("📄 {}", item.name)
                     };
-                    let payload = format!("L:{}", item.name);
+                    let payload = if item.is_dir {
+                        format!("LD:{}", item.name)
+                    } else {
+                        format!("L:{}", item.name)
+                    };
                     let drag = ui.dnd_drag_source(
                         ui.scope_id().with(("local_drag", i)),
                         payload,
@@ -1049,18 +1132,34 @@ impl RustyScpApp {
         });
         let _ = inner;
         if let Some(payload) = dropped {
-            if let Some(remote) = payload.strip_prefix("R:") {
+            let parsed = payload
+                .strip_prefix("RD:")
+                .map(|r| (r, true))
+                .or_else(|| payload.strip_prefix("R:").map(|r| (r, false)));
+            if let Some((remote, is_dir)) = parsed {
                 let name = PathBuf::from(remote)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| remote.to_string());
-                let local = local_path_for_drop.join(&name);
+                // Directories land inside the current local dir; the
+                // backend creates <local>/<name> itself.
+                let local = if is_dir {
+                    local_path_for_drop.clone()
+                } else {
+                    local_path_for_drop.join(&name)
+                };
                 self.log(self.tf("log.download", &[("remote", &remote), ("local", &local.display().to_string())]));
-                self.sessions[active].remote_send(RemoteCmd::Download {
+                let tid = self.alloc_tid();
+                let cmd = RemoteCmd::Download {
+                    tid,
                     remote: remote.to_string(),
                     local,
-                    resume: false,
-                });
+                    is_dir,
+                    resume: self.xfer_resume,
+                    include: self.xfer_include.clone(),
+                    exclude: self.xfer_exclude.clone(),
+                };
+                self.send_xfer(active, cmd);
             }
         }
         ui.separator();
@@ -1200,7 +1299,11 @@ impl RustyScpApp {
                         format!("📄 {}", item.name)
                     };
                     let full_remote = join_remote(&remote_path, &item.name);
-                    let payload = format!("R:{full_remote}");
+                    let payload = if item.is_dir {
+                        format!("RD:{full_remote}")
+                    } else {
+                        format!("R:{full_remote}")
+                    };
                     let drag = ui.dnd_drag_source(
                         ui.scope_id().with(("remote_drag", i)),
                         payload,
@@ -1229,14 +1332,27 @@ impl RustyScpApp {
         });
         let _ = inner;
         if let Some(payload) = dropped {
-            if let Some(name) = payload.strip_prefix("L:") {
+            let parsed = payload
+                .strip_prefix("LD:")
+                .map(|n| (n, true))
+                .or_else(|| payload.strip_prefix("L:").map(|n| (n, false)));
+            if let Some((name, is_dir)) = parsed {
                 let local = local_path_for_drop.join(name);
+                // For directories `local` is verified against the fs in
+                // case the payload flag and reality disagree.
+                let is_dir = is_dir || local.is_dir();
                 self.log(self.tf("log.upload", &[("local", &local.display().to_string()), ("dir", &remote_path_for_drop)]));
-                self.sessions[active].remote_send(RemoteCmd::Upload {
+                let tid = self.alloc_tid();
+                let cmd = RemoteCmd::Upload {
+                    tid,
                     local,
                     remote_dir: remote_path_for_drop.clone(),
-                    resume: false,
-                });
+                    is_dir,
+                    resume: self.xfer_resume,
+                    include: self.xfer_include.clone(),
+                    exclude: self.xfer_exclude.clone(),
+                };
+                self.send_xfer(active, cmd);
             }
         }
         ui.separator();
@@ -1260,9 +1376,24 @@ impl RustyScpApp {
         let local_dir = self.sessions[active].local_path.clone();
         for name in names {
             let remote = join_remote(&remote_dir, &name);
-            let local = local_dir.join(&name);
+            let is_dir = self.sessions[active]
+                .remote_items
+                .iter()
+                .any(|it| it.name == name && it.is_dir);
+            // Directories land inside the current local dir.
+            let local = if is_dir { local_dir.clone() } else { local_dir.join(&name) };
             self.log(self.tf("log.download", &[("remote", &remote), ("local", &local.display().to_string())]));
-            self.sessions[active].remote_send(RemoteCmd::Download { remote, local, resume: false });
+            let tid = self.alloc_tid();
+            let cmd = RemoteCmd::Download {
+                tid,
+                remote,
+                local,
+                is_dir,
+                resume: self.xfer_resume,
+                include: self.xfer_include.clone(),
+                exclude: self.xfer_exclude.clone(),
+            };
+            self.send_xfer(active, cmd);
         }
         self.remote_selected.clear();
     }
@@ -1281,46 +1412,221 @@ impl RustyScpApp {
         let local_dir = self.sessions[active].local_path.clone();
         for name in names {
             let local = local_dir.join(&name);
-            if !local.is_file() {
+            let is_dir = local.is_dir();
+            if !is_dir && !local.is_file() {
                 continue;
             }
             self.log(self.tf("log.upload", &[("local", &local.display().to_string()), ("dir", &remote_dir)]));
-            self.sessions[active].remote_send(RemoteCmd::Upload {
+            let tid = self.alloc_tid();
+            let cmd = RemoteCmd::Upload {
+                tid,
                 local,
                 remote_dir: remote_dir.clone(),
-                resume: false,
-            });
+                is_dir,
+                resume: self.xfer_resume,
+                include: self.xfer_include.clone(),
+                exclude: self.xfer_exclude.clone(),
+            };
+            self.send_xfer(active, cmd);
         }
         self.local_selected.clear();
     }
 
     // ----- Transfer progress -----
+    fn alloc_tid(&mut self) -> u64 {
+        let t = self.next_tid;
+        self.next_tid += 1;
+        t
+    }
+
+    /// Sends a transfer command and tracks it for the queue panel.
+    fn send_xfer(&mut self, sess: usize, cmd: RemoteCmd) {
+        let tid = match &cmd {
+            RemoteCmd::Download { tid, .. }
+            | RemoteCmd::Upload { tid, .. }
+            | RemoteCmd::UploadTo { tid, .. } => *tid,
+            _ => return,
+        };
+        self.queued_cmds.insert(tid, cmd.clone());
+        self.sessions[sess].remote_send(cmd);
+        self.active_transfers.push(ActiveTransfer {
+            tid,
+            sess,
+            name: String::new(),
+            done: 0,
+            total: 0,
+            paused: false,
+        });
+    }
+
+    /// Resends a failed transfer with resume enabled (WinSCP retry).
+    fn retry_transfer(&mut self, idx: usize) {
+        let (mut cmd, sess) = match self.finished_transfers.get(idx) {
+            Some(ft) if !ft.ok => (ft.cmd.clone(), ft.sess),
+            _ => return,
+        };
+        let tid = self.alloc_tid();
+        match &mut cmd {
+            RemoteCmd::Download { tid: t, resume, .. }
+            | RemoteCmd::Upload { tid: t, resume, .. }
+            | RemoteCmd::UploadTo { tid: t, resume, .. } => {
+                *t = tid;
+                *resume = true;
+            }
+            _ => return,
+        }
+        self.finished_transfers.remove(idx);
+        self.send_xfer(sess, cmd);
+    }
+
+    /// Pause/resume/cancel a running transfer from the queue panel.
+    fn transfer_ctl(&mut self, tid: u64, sess: usize, action: backend::TransferAction) {
+        self.sessions[sess].remote_send(RemoteCmd::TransferCtl { tid, action });
+        if let Some(t) = self.active_transfers.iter_mut().find(|t| t.tid == tid) {
+            t.paused = matches!(action, backend::TransferAction::Pause);
+        }
+    }
+
+    // ----- Transfer progress -----
     fn transfers_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        let mut ctl: Option<(u64, usize, backend::TransferAction)> = None;
+        let mut retry_idx: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut clear_done = false;
+        ui.horizontal(|ui| {
             ui.strong(self.t("transfers.title"));
-            for t in &self.active_transfers {
-                let frac = if t.total > 0 {
-                    (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(&t.name);
-                        ui.small(format!(
-                            "{} / {}",
-                            format_size(t.done),
-                            if t.total > 0 { format_size(t.total) } else { "?".into() }
-                        ));
-                    });
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(220.0)
-                            .text(format!("{:.0}%", frac * 100.0)),
-                    );
-                });
+            ui.add_space(8.0);
+            if ui.small_button(self.t("xfer.settings")).clicked() {
+                self.xfer_dialog = true;
+            }
+            if !self.finished_transfers.is_empty()
+                && ui.small_button(self.t("queue.clear_done")).clicked()
+            {
+                clear_done = true;
             }
         });
+        if self.active_transfers.is_empty() && self.finished_transfers.is_empty() {
+            ui.small(self.t("queue.empty"));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("transfer_queue")
+            .max_height(140.0)
+            .show(ui, |ui| {
+                for i in 0..self.active_transfers.len() {
+                    let t = &self.active_transfers[i];
+                    let frac = if t.total > 0 {
+                        (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(if t.paused { "⏸" } else { "▶" });
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(if t.name.is_empty() { "…".into() } else { t.name.clone() });
+                                ui.small(format!(
+                                    "{} / {}",
+                                    format_size(t.done),
+                                    if t.total > 0 { format_size(t.total) } else { "?".into() }
+                                ));
+                            });
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(200.0)
+                                    .text(format!("{:.0}%", frac * 100.0)),
+                            );
+                        });
+                        if t.paused {
+                            if ui.small_button(self.t("queue.resume")).clicked() {
+                                ctl = Some((t.tid, t.sess, backend::TransferAction::Resume));
+                            }
+                        } else if ui.small_button(self.t("queue.pause")).clicked() {
+                            ctl = Some((t.tid, t.sess, backend::TransferAction::Pause));
+                        }
+                        if ui.small_button(self.t("queue.cancel")).clicked() {
+                            ctl = Some((t.tid, t.sess, backend::TransferAction::Cancel));
+                        }
+                    });
+                }
+                for i in 0..self.finished_transfers.len() {
+                    let ft = &self.finished_transfers[i];
+                    ui.horizontal(|ui| {
+                        ui.label(if ft.ok { "✓" } else { "✖" });
+                        ui.label(&ft.name);
+                        if !ft.ok {
+                            ui.small(&ft.err);
+                            if ui.small_button(self.t("queue.retry")).clicked() {
+                                retry_idx = Some(i);
+                            }
+                        }
+                        if ui.small_button("✕").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+            });
+        if clear_done {
+            self.finished_transfers.retain(|f| !f.ok);
+        }
+        if let Some(i) = remove_idx {
+            self.finished_transfers.remove(i);
+        }
+        if let Some(i) = retry_idx {
+            self.retry_transfer(i);
+        }
+        if let Some((tid, sess, action)) = ctl {
+            self.transfer_ctl(tid, sess, action);
+        }
+    }
+
+    /// WinSCP-style transfer settings: resume + file masks.
+    fn xfer_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.xfer_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let mut resume = self.xfer_resume;
+        let mut include = self.xfer_include.clone();
+        let mut exclude = self.xfer_exclude.clone();
+        let title = self.t("xfer.title");
+        let l_resume = self.t("xfer.resume");
+        let l_include = self.t("xfer.include");
+        let l_exclude = self.t("xfer.exclude");
+        let l_hint = self.t("xfer.hint");
+        let l_ok = self.t("common.ok");
+        let l_cancel = self.t("common.cancel");
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.checkbox(&mut resume, l_resume);
+                ui.add_space(6.0);
+                ui.label(l_include);
+                ui.text_edit_singleline(&mut include);
+                ui.label(l_exclude);
+                ui.text_edit_singleline(&mut exclude);
+                ui.small(l_hint);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(l_ok).clicked() {
+                        apply = true;
+                    }
+                    if ui.button(l_cancel).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            self.xfer_resume = resume;
+            self.xfer_include = include.trim().to_string();
+            self.xfer_exclude = exclude.trim().to_string();
+            self.xfer_dialog = false;
+        } else {
+            self.xfer_dialog = open && !cancel;
+        }
     }
 
     // ----- Console -----
@@ -1699,6 +2005,7 @@ impl RustyScpApp {
         self.find_dialog_ui(ctx);
         self.sync_dialog_ui(ctx);
         self.editor_ui(ctx);
+        self.xfer_settings_dialog(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -2582,6 +2889,8 @@ impl RustyScpApp {
         let local_root = PathBuf::from(self.sync_local_dir.trim());
         let remote_root = self.sync_remote_dir.trim().to_string();
         let mut remote_dirs: Vec<String> = Vec::new();
+        // Transfer commands are collected first: `d` borrows self.sync_diffs.
+        let mut pending: Vec<RemoteCmd> = Vec::new();
         for d in &self.sync_diffs {
             if !d.selected {
                 continue;
@@ -2597,7 +2906,8 @@ impl RustyScpApp {
                         if parent_rel != "/" && parent_rel != d.rel {
                             remote_dirs.push(join_remote(&remote_root, &parent_rel));
                         }
-                        self.sessions[active].remote_send(RemoteCmd::UploadTo {
+                        pending.push(RemoteCmd::UploadTo {
+                            tid: 0,
                             local: local_root.join(d.rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
                             remote,
                             resume: true,
@@ -2612,15 +2922,29 @@ impl RustyScpApp {
                         if let Some(parent) = local.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
-                        self.sessions[active].remote_send(RemoteCmd::Download {
+                        pending.push(RemoteCmd::Download {
+                            tid: 0,
                             remote: join_remote(&remote_root, &d.rel),
                             local,
+                            is_dir: false,
                             resume: true,
+                            include: String::new(),
+                            exclude: String::new(),
                         });
                     }
                 }
                 SyncDir::Identical => {}
             }
+        }
+        for mut cmd in pending {
+            let tid = self.alloc_tid();
+            match &mut cmd {
+                RemoteCmd::Download { tid: t, .. }
+                | RemoteCmd::Upload { tid: t, .. }
+                | RemoteCmd::UploadTo { tid: t, .. } => *t = tid,
+                _ => {}
+            }
+            self.send_xfer(active, cmd);
         }
         remote_dirs.sort();
         remote_dirs.dedup();
@@ -2795,7 +3119,9 @@ impl RustyScpApp {
             }
             ed.temp_path = Some(tmp.clone());
             ed.dirty = false;
+            // Editor uploads bypass the queue tracking (internal op).
             self.sessions[sess_idx].remote_send(RemoteCmd::UploadTo {
+                tid: 0,
                 local: tmp,
                 remote,
                 resume: false,
