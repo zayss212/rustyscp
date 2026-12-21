@@ -61,6 +61,10 @@ struct Session {
     pending_ki: Option<KiPrompt>,
     /// Active SSH tunnels reported by the backend.
     tunnels: Vec<backend::TunnelInfo>,
+    /// Explorer-mode directory tree nodes keyed by remote path.
+    remote_tree: HashMap<String, TreeNode>,
+    /// Monotonic id for tree listing requests.
+    next_tree_req: u64,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -85,6 +89,8 @@ impl Session {
             pending_hostkey: None,
             pending_ki: None,
             tunnels: Vec::new(),
+            remote_tree: HashMap::new(),
+            next_tree_req: 1,
             local_items,
             remote_items: Vec::new(),
             last_remote_stat: None,
@@ -128,6 +134,7 @@ impl Session {
         self.pending_hostkey = None;
         self.pending_ki = None;
         self.tunnels.clear();
+        self.remote_tree.clear();
     }
 
     fn tunnel_add(&self, local_port: u16, remote_host: &str, remote_port: u16) {
@@ -149,6 +156,46 @@ impl Session {
     fn tunnel_list(&self) {
         if let Some(r) = &self.remote {
             let _ = r.cmd_tx.send(RemoteCmd::ListTunnels);
+        }
+    }
+
+    /// Toggles a tree node; expanding an unloaded node requests its
+    /// directory listing from the backend.
+    fn tree_toggle(&mut self, path: &str) {
+        let node = self.remote_tree.entry(path.to_string()).or_insert(TreeNode {
+            expanded: false,
+            loading: false,
+            dirs: Vec::new(),
+            req: None,
+        });
+        node.expanded = !node.expanded;
+        if node.expanded && node.dirs.is_empty() && node.req.is_none() {
+            node.loading = true;
+            let req = self.next_tree_req;
+            self.next_tree_req += 1;
+            node.req = Some(req);
+            if let Some(r) = &self.remote {
+                let _ = r.cmd_tx.send(RemoteCmd::TreeList {
+                    req,
+                    path: path.to_string(),
+                });
+            }
+        }
+    }
+
+    /// Applies a TreeListDone reply to the matching tree node.
+    fn tree_apply(&mut self, req: u64, path: &str, entries: &[RemoteEntry]) {
+        if let Some(node) = self.remote_tree.get_mut(path) {
+            if node.req == Some(req) {
+                node.dirs = entries
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.name.clone())
+                    .collect();
+                node.dirs.sort_by_key(|n| n.to_lowercase());
+                node.loading = false;
+                node.req = None;
+            }
         }
     }
 
@@ -428,6 +475,8 @@ struct RustyScpApp {
     pref_theme: egui::ThemePreference,
     pref_show_hidden: bool,
     pref_confirm_delete: bool,
+    /// WinSCP interface mode: dual-pane commander vs explorer tree.
+    pref_explorer: bool,
     /// Session log file path (WinSCP logging); empty = disabled.
     log_file: String,
     op_dialog: Option<OpDialog>,
@@ -575,6 +624,16 @@ struct KiPrompt {
     /// (prompt text, echo allowed) pairs.
     prompts: Vec<(String, bool)>,
     answers: Vec<String>,
+}
+
+/// One node of the explorer-mode remote directory tree.
+struct TreeNode {
+    expanded: bool,
+    loading: bool,
+    /// Child directory names (files are not shown in the tree).
+    dirs: Vec<String>,
+    /// Pending TreeList request id, if any.
+    req: Option<u64>,
 }
 
 /// Which pane currently receives copy/paste commands.
@@ -794,6 +853,7 @@ impl RustyScpApp {
             },
             pref_show_hidden: i18n::load_pref("ShowHidden").as_deref() != Some("0"),
             pref_confirm_delete: i18n::load_pref("ConfirmDelete").as_deref() != Some("0"),
+            pref_explorer: i18n::load_pref("InterfaceMode").as_deref() == Some("explorer"),
             log_file: i18n::load_pref("LogFile").unwrap_or_default(),
             op_dialog: None,
             path_edit: String::new(),
@@ -913,6 +973,20 @@ impl RustyScpApp {
                     RemoteEvent::Tunnels(list) => {
                         self.sessions[i].tunnels = list;
                     }
+                    RemoteEvent::TreeListDone { req, path, result } => match result {
+                        Ok(entries) => self.sessions[i].tree_apply(req, &path, &entries),
+                        Err(err) => {
+                            if let Some(node) =
+                                self.sessions[i].remote_tree.get_mut(&path)
+                            {
+                                if node.req == Some(req) {
+                                    node.loading = false;
+                                    node.req = None;
+                                }
+                            }
+                            self.log(self.tf("log.list_failed", &[("err", &err)]));
+                        }
+                    },
                     RemoteEvent::OpDone { description, result } => {
                         match result {
                             Ok(()) => {
@@ -1526,6 +1600,22 @@ impl RustyScpApp {
 
     // ----- The two file panes -----
     fn file_panes(&mut self, ui: &mut egui::Ui) {
+        if self.pref_explorer {
+            // WinSCP Explorer interface: local files on the bottom,
+            // remote directory tree on the left, remote files center.
+            egui::Panel::bottom("local_panel_exp")
+                .resizable(true)
+                .default_size(260.0)
+                .size_range(120.0..=800.0)
+                .show(ui, |ui| self.local_pane(ui));
+            egui::Panel::left("remote_tree")
+                .resizable(true)
+                .default_size(220.0)
+                .size_range(120.0..=500.0)
+                .show(ui, |ui| self.remote_tree(ui));
+            egui::CentralPanel::no_frame().show(ui, |ui| self.remote_pane(ui));
+            return;
+        }
         let half = ui.available_width() * 0.5;
         egui::Panel::left("local_pane")
             .resizable(true)
@@ -1533,6 +1623,87 @@ impl RustyScpApp {
             .size_range(250.0..=f32::INFINITY)
             .show(ui, |ui| self.local_pane(ui));
         egui::CentralPanel::no_frame().show(ui, |ui| self.remote_pane(ui));
+    }
+
+    /// Explorer-mode remote directory tree (lazy-loaded per node).
+    fn remote_tree(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong(self.t("tree.title"));
+            ui.separator();
+            if ui.small_button("⟳").on_hover_text(self.t("tree.refresh")).clicked() {
+                let active = self.active;
+                self.sessions[active].remote_tree.clear();
+                self.sessions[active].tree_toggle("/");
+            }
+        });
+        ui.separator();
+        if !self.sessions[self.active].remote_connected() {
+            ui.small(self.t("pane.remote_empty"));
+            return;
+        }
+        // Ensure the root node exists and is expanded once.
+        {
+            let s = &mut self.sessions[self.active];
+            let node = s.remote_tree.entry("/".to_string()).or_insert(TreeNode {
+                expanded: false,
+                loading: false,
+                dirs: Vec::new(),
+                req: None,
+            });
+            if !node.expanded && node.dirs.is_empty() && node.req.is_none() {
+                node.expanded = true;
+                node.loading = true;
+                let req = s.next_tree_req;
+                s.next_tree_req += 1;
+                node.req = Some(req);
+                if let Some(r) = &s.remote {
+                    let _ = r.cmd_tx.send(RemoteCmd::TreeList { req, path: "/".into() });
+                }
+            }
+        }
+        let active = self.active;
+        self.render_tree_node(ui, "/", 0, active);
+    }
+
+    /// Renders one tree node and, when expanded, its child directories.
+    fn render_tree_node(&mut self, ui: &mut egui::Ui, path: &str, depth: usize, active: usize) {
+        let (expanded, loading, dirs) = {
+            let Some(node) = self.sessions[active].remote_tree.get(path) else {
+                return;
+            };
+            (node.expanded, node.loading, node.dirs.clone())
+        };
+        let name = if path == "/" {
+            "/".to_string()
+        } else {
+            remote_base_name(path)
+        };
+        let arrow = if expanded { "▼" } else { "▶" };
+        let selected = self.sessions[active].remote_path == path;
+        let label = format!("{} {}{}", arrow, name, if loading { " …" } else { "" });
+        ui.horizontal(|ui| {
+            ui.add_space(10.0 * depth as f32);
+            let resp = ui.selectable_label(selected, label);
+            if resp.clicked() {
+                self.pane_focus = PaneFocus::Remote;
+                if self.sessions[active].remote_tree.get(path).map(|n| n.expanded) == Some(true) {
+                    // Already expanded: navigate into it like WinSCP.
+                    self.sessions[active].remote_list_dir(path);
+                } else {
+                    self.sessions[active].tree_toggle(path);
+                }
+            }
+            if resp.double_clicked() {
+                self.pane_focus = PaneFocus::Remote;
+                self.sessions[active].remote_list_dir(path);
+            }
+        });
+        if expanded {
+            for child in dirs {
+                let child_path = join_remote(path, &child);
+                self.render_tree_node(ui, &child_path, depth + 1, active);
+            }
+        }
     }
 
     fn local_pane(&mut self, ui: &mut egui::Ui) {
@@ -2400,6 +2571,7 @@ impl RustyScpApp {
         let mut confirm_delete = self.pref_confirm_delete;
         let mut log_file = self.log_file.clone();
         let mut auto_refresh = self.auto_refresh_secs.to_string();
+        let mut explorer = self.pref_explorer;
         let title = self.t("prefs.title");
         let l_theme = self.t("prefs.theme");
         let l_theme_sys = self.t("prefs.theme_system");
@@ -2412,6 +2584,7 @@ impl RustyScpApp {
         let l_autorefresh = self.t("prefs.auto_refresh");
         let l_interface = self.t("prefs.interface");
         let l_commander = self.t("prefs.commander");
+        let l_explorer = self.t("prefs.explorer");
         let l_ok = self.t("common.ok");
         let l_cancel = self.t("common.cancel");
         egui::Window::new(title)
@@ -2419,7 +2592,15 @@ impl RustyScpApp {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(l_interface);
+                ui.horizontal(|ui| {
+                    ui.label(l_interface);
+                    egui::ComboBox::from_id_salt("pref_interface")
+                        .selected_text(if explorer { l_explorer.clone() } else { l_commander.clone() })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut explorer, false, l_commander.clone());
+                            ui.selectable_value(&mut explorer, true, l_explorer.clone());
+                        });
+                });
                 ui.horizontal(|ui| {
                     ui.label(l_theme);
                     egui::ComboBox::from_id_salt("pref_theme")
@@ -2479,6 +2660,8 @@ impl RustyScpApp {
             self.pref_confirm_delete = confirm_delete;
             self.log_file = log_file;
             self.auto_refresh_secs = auto_refresh.trim().parse().unwrap_or(0);
+            self.pref_explorer = explorer;
+            i18n::save_pref("InterfaceMode", if explorer { "explorer" } else { "commander" });
             i18n::save_pref("AutoRefreshSecs", &self.auto_refresh_secs.to_string());
             i18n::save_pref("Theme", theme.name());
             i18n::save_pref("ShowHidden", if show_hidden { "1" } else { "0" });

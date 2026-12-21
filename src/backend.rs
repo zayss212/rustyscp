@@ -134,6 +134,8 @@ pub enum RemoteCmd {
     RemoveTunnel { local_port: u16 },
     /// Ask for the current tunnel list (replies with RemoteEvent::Tunnels).
     ListTunnels,
+    /// Directory listing for the explorer tree (replies TreeListDone).
+    TreeList { req: u64, path: String },
     /// Deletes a file, or a directory recursively (like WinSCP).
     Remove { path: String, is_dir: bool },
     Chmod { path: String, mode: u32 },
@@ -232,6 +234,12 @@ pub enum RemoteEvent {
     ExecDone { code: i32 },
     /// Active SSH tunnels (reply to RemoteCmd::ListTunnels).
     Tunnels(Vec<TunnelInfo>),
+    /// Explorer-tree directory listing reply.
+    TreeListDone {
+        req: u64,
+        path: String,
+        result: Result<Vec<RemoteEntry>, String>,
+    },
     /// Keyboard-interactive authentication asks for user input.
     KiPrompt {
         name: String,
@@ -585,6 +593,18 @@ fn worker(
                     Conn::Dav(d) => dav_list(d, &path),
                 };
                 let _ = evt_tx.send(RemoteEvent::ListDir { path, result });
+            }
+            RemoteCmd::TreeList { req, path } => {
+                let result = match conn.as_mut() {
+                    Some(c) => match c {
+                        Conn::Sftp(s) => sftp_list(s, &path),
+                        Conn::Scp(s) => scp_list(s, &path),
+                        Conn::Ftp(f) => ftp_list(f, &path),
+                        Conn::Dav(d) => dav_list(d, &path),
+                    },
+                    None => Err("Not connected".into()),
+                };
+                let _ = evt_tx.send(RemoteEvent::TreeListDone { req, path, result });
             }
             RemoteCmd::Mkdir(path) => {
                 let result = with_conn(&mut conn, |c| remote_mkdir(c, &path));
