@@ -444,6 +444,12 @@ struct SessionUrl {
     path: String,
 }
 
+/// Single-quotes a path for `sh -c` (external editor commands).
+#[cfg(not(windows))]
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn parse_session_url(url: &str) -> Option<SessionUrl> {
     let (scheme, rest) = url.split_once("://")?;
     let proto = match scheme.to_ascii_lowercase().as_str() {
@@ -572,6 +578,8 @@ struct RustyScpApp {
     proxy_user_input: String,
     proxy_pass_input: String,
     agent_forward_input: bool,
+    /// FTP passive mode checkbox (FTP/FTPS sessions only).
+    ftp_passive_input: bool,
     /// Synchronized browse: remote directory follows the local one.
     sync_browse: bool,
     /// WinSCP-style clipboard: copied files waiting for a paste.
@@ -585,6 +593,10 @@ struct RustyScpApp {
     tunnel_remote_port: String,
     /// Seconds between remote directory refreshes (0 = off).
     auto_refresh_secs: u64,
+    /// External editor command (WinSCP "Editor" preference).
+    external_editor: String,
+    /// PuTTY executable path (empty = "putty" on PATH).
+    putty_path: String,
     last_auto_refresh: std::time::Instant,
     /// Session URL passed on the command line (winscp:// style),
     /// consumed on the first frame.
@@ -637,6 +649,19 @@ struct RustyScpApp {
     editor: Option<EditorState>,
     /// Remote path whose content is being fetched for the editor.
     editor_pending: Option<String>,
+    /// Remote file being fetched for the external editor: (session idx,
+    /// remote path, temp working copy, display name).
+    ext_pending: Option<(usize, String, PathBuf, String)>,
+    /// Temp files opened in the external editor; auto-uploaded on change.
+    ext_watch: Vec<ExtWatch>,
+}
+
+/// A temp file opened in an external editor, watched for modifications.
+struct ExtWatch {
+    tmp: PathBuf,
+    session: usize,
+    remote: String,
+    last_mtime: Option<std::time::SystemTime>,
 }
 
 /// Internal editor state. `remote` is Some((remote_path)) when the file
@@ -810,6 +835,7 @@ struct SiteDialog {
     proxy_port_input: String,
     proxy_user_input: String,
     proxy_pass_input: String,
+    ftp_passive: bool,
 }
 
 impl SiteDialog {
@@ -834,6 +860,7 @@ impl SiteDialog {
             proxy_port_input: "1080".to_string(),
             proxy_user_input: String::new(),
             proxy_pass_input: String::new(),
+            ftp_passive: true,
         }
     }
 
@@ -863,6 +890,7 @@ impl SiteDialog {
             proxy_port_input: site.proxy_port.to_string(),
             proxy_user_input: site.proxy_user.clone(),
             proxy_pass_input: site.proxy_password.clone().unwrap_or_default(),
+            ftp_passive: site.ftp_passive,
         }
     }
 
@@ -899,6 +927,7 @@ impl SiteDialog {
             } else {
                 Some(self.proxy_pass_input.clone())
             },
+            ftp_passive: self.ftp_passive,
         }
     }
 }
@@ -953,6 +982,7 @@ impl RustyScpApp {
             proxy_user_input: String::new(),
             proxy_pass_input: String::new(),
             agent_forward_input: false,
+            ftp_passive_input: true,
             sync_browse: i18n::load_pref("SyncBrowse").as_deref() == Some("1"),
             clipboard: None,
             pane_focus: PaneFocus::Remote,
@@ -963,6 +993,8 @@ impl RustyScpApp {
             auto_refresh_secs: i18n::load_pref("AutoRefreshSecs")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            external_editor: i18n::load_pref("ExternalEditor").unwrap_or_default(),
+            putty_path: i18n::load_pref("PuttyPath").unwrap_or_default(),
             last_auto_refresh: std::time::Instant::now(),
             cli_url: std::env::args().nth(1),
             cli_remote_path: None,
@@ -999,6 +1031,8 @@ impl RustyScpApp {
             sync_diffs: Vec::new(),
             editor: None,
             editor_pending: None,
+            ext_pending: None,
+            ext_watch: Vec::new(),
         }
     }
 
@@ -1193,6 +1227,41 @@ impl RustyScpApp {
                         }
                     }
                     RemoteEvent::FileContent { remote, result } => {
+                        if self.ext_pending.as_ref().map(|e| &e.1) == Some(&remote) {
+                            let (sess_idx, _, tmp, name) =
+                                self.ext_pending.take().unwrap();
+                            match &result {
+                                Ok(bytes) => {
+                                    if let Some(dir) = tmp.parent() {
+                                        let _ = std::fs::create_dir_all(dir);
+                                    }
+                                    if std::fs::write(&tmp, &bytes).is_ok() {
+                                        match self.spawn_editor(&tmp) {
+                                            Ok(()) => {
+                                                let mtime = std::fs::metadata(&tmp)
+                                                    .and_then(|m| m.modified())
+                                                    .ok();
+                                                self.ext_watch.push(ExtWatch {
+                                                    tmp: tmp.clone(),
+                                                    session: sess_idx,
+                                                    remote: remote.clone(),
+                                                    last_mtime: mtime,
+                                                });
+                                                self.log(self.tf(
+                                                    "log.ext_editor_opened",
+                                                    &[("name", &name)],
+                                                ));
+                                            }
+                                            Err(err) => self.log(format!(
+                                                "{}: {err}",
+                                                self.t("log.ext_editor_failed")
+                                            )),
+                                        }
+                                    }
+                                }
+                                Err(err) => self.log(format!("Read {remote}: {err}")),
+                            }
+                        }
                         if self.editor_pending.as_deref() == Some(remote.as_str()) {
                             self.editor_pending = None;
                             match result {
@@ -1232,6 +1301,7 @@ impl eframe::App for RustyScpApp {
             self.open_cli_url(&url);
         }
         self.poll_remote_events();
+        self.poll_external_editors();
         // "Keep remote directory up to date": periodic re-listing.
         if self.auto_refresh_secs > 0
             && self.last_auto_refresh.elapsed()
@@ -1404,6 +1474,16 @@ impl RustyScpApp {
                     {
                         let active = self.active;
                         self.open_in_putty(active);
+                        ui.close();
+                    }
+                    let has_sel = !self.remote_selected.is_empty()
+                        || !self.local_selected.is_empty();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new(self.t("commands_menu.external_editor")))
+                        .clicked()
+                    {
+                        let active = self.active;
+                        self.open_external_editor(active);
                         ui.close();
                     }
                     if !self.custom_cmds.is_empty() {
@@ -2159,7 +2239,12 @@ impl RustyScpApp {
             return;
         }
         let target = format!("{}@{}", p.user, p.host);
-        match std::process::Command::new("putty")
+        let putty = if self.putty_path.trim().is_empty() {
+            "putty".to_string()
+        } else {
+            self.putty_path.trim().to_string()
+        };
+        match std::process::Command::new(putty)
             .arg("-ssh")
             .arg("-P")
             .arg(p.port.to_string())
@@ -2684,6 +2769,8 @@ impl RustyScpApp {
         let mut log_file = self.log_file.clone();
         let mut auto_refresh = self.auto_refresh_secs.to_string();
         let mut explorer = self.pref_explorer;
+        let mut external_editor = self.external_editor.clone();
+        let mut putty_path = self.putty_path.clone();
         let title = self.t("prefs.title");
         let l_theme = self.t("prefs.theme");
         let l_theme_sys = self.t("prefs.theme_system");
@@ -2694,6 +2781,8 @@ impl RustyScpApp {
         let l_logfile = self.t("prefs.log_file");
         let l_browse = self.t("site_dialog.browse");
         let l_autorefresh = self.t("prefs.auto_refresh");
+        let l_ext_editor = self.t("prefs.external_editor");
+        let l_putty = self.t("prefs.putty_path");
         let l_interface = self.t("prefs.interface");
         let l_commander = self.t("prefs.commander");
         let l_explorer = self.t("prefs.explorer");
@@ -2758,6 +2847,22 @@ impl RustyScpApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.label(l_ext_editor);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut external_editor)
+                            .hint_text(self.t("prefs.external_editor_hint")),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(l_putty);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut putty_path)
+                            .hint_text("putty"),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
                     if ui.button(l_ok).clicked() {
                         apply = true;
                     }
@@ -2773,8 +2878,12 @@ impl RustyScpApp {
             self.log_file = log_file;
             self.auto_refresh_secs = auto_refresh.trim().parse().unwrap_or(0);
             self.pref_explorer = explorer;
+            self.external_editor = external_editor.trim().to_string();
+            self.putty_path = putty_path.trim().to_string();
             i18n::save_pref("InterfaceMode", if explorer { "explorer" } else { "commander" });
             i18n::save_pref("AutoRefreshSecs", &self.auto_refresh_secs.to_string());
+            i18n::save_pref("ExternalEditor", &self.external_editor);
+            i18n::save_pref("PuttyPath", &self.putty_path);
             i18n::save_pref("Theme", theme.name());
             i18n::save_pref("ShowHidden", if show_hidden { "1" } else { "0" });
             i18n::save_pref("ConfirmDelete", if confirm_delete { "1" } else { "0" });
@@ -3018,6 +3127,11 @@ impl RustyScpApp {
                             ui.checkbox(&mut self.agent_forward_input, fwd_label);
                             ui.end_row();
                         }
+                        if matches!(self.proto_sel, Protocol::Ftp | Protocol::Ftps) {
+                            let pasv_label = self.t("session_dialog.ftp_passive");
+                            ui.checkbox(&mut self.ftp_passive_input, pasv_label);
+                            ui.end_row();
+                        }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -3073,6 +3187,7 @@ impl RustyScpApp {
                                             self.proto_sel,
                                             Protocol::Sftp | Protocol::Scp
                                         ),
+                                    ftp_passive: self.ftp_passive_input,
                                 });
                                 self.sessions.push(s);
                                 self.active = self.sessions.len() - 1;
@@ -3374,8 +3489,27 @@ impl RustyScpApp {
                     ("ki", String::new(), String::new(), String::new())
                 }
             };
+            let proxy_kind = p
+                .proxy
+                .as_ref()
+                .map(|px| match px.kind {
+                    ProxyKind::Socks4 => "socks4",
+                    ProxyKind::Socks5 => "socks5",
+                    ProxyKind::Http => "http",
+                })
+                .unwrap_or("")
+                .to_string();
+            let (proxy_host, proxy_port, proxy_user, proxy_pass) = match &p.proxy {
+                Some(px) => (
+                    px.host.clone(),
+                    px.port.to_string(),
+                    px.user.clone().unwrap_or_default(),
+                    px.pass.clone().unwrap_or_default(),
+                ),
+                None => (String::new(), String::new(), String::new(), String::new()),
+            };
             lines.push(format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 s.name,
                 p.protocol.label(),
                 p.host,
@@ -3384,9 +3518,25 @@ impl RustyScpApp {
                 auth_tag,
                 key_path,
                 s.remote_path,
-                s.local_path.display()
+                s.local_path.display(),
+                proxy_kind,
+                proxy_host,
+                proxy_port,
+                proxy_user,
+                if p.ftp_passive { "1" } else { "0" }
             ));
             secrets.push((lines.len() - 1, password, key_pass));
+            if !proxy_pass.is_empty() {
+                let _ = site_manager::keyring_set_account(
+                    &format!("workspacep:{}", lines.len() - 1),
+                    &proxy_pass,
+                );
+            } else {
+                site_manager::keyring_delete_account(&format!(
+                    "workspacep:{}",
+                    lines.len() - 1
+                ));
+            }
         }
         save_named_list("workspace", &lines);
         for (i, pw, kpp) in secrets {
@@ -3442,6 +3592,19 @@ impl RustyScpApp {
                         .unwrap_or_default(),
                 ),
             };
+            let proxy_kind = match f.get(9).copied().unwrap_or("") {
+                "socks4" => Some(ProxyKind::Socks4),
+                "socks5" => Some(ProxyKind::Socks5),
+                "http" => Some(ProxyKind::Http),
+                _ => None,
+            };
+            let proxy = proxy_kind.map(|kind| ProxyParams {
+                kind,
+                host: f.get(10).copied().unwrap_or("").to_string(),
+                port: f.get(11).and_then(|v| v.parse().ok()).unwrap_or(1080),
+                user: f.get(12).copied().filter(|u| !u.is_empty()).map(str::to_string),
+                pass: site_manager::keyring_get_account(&format!("workspacep:{i}")),
+            });
             let mut s = Session::new(f[0]);
             s.local_path = PathBuf::from(f[8]);
             s.remote_path = f[7].to_string();
@@ -3452,8 +3615,9 @@ impl RustyScpApp {
                 port,
                 user: f[4].to_string(),
                 auth,
-                proxy: None,
+                proxy,
                 agent_forward: false,
+                ftp_passive: f.get(14).copied() != Some("0"),
             });
             self.sessions.push(s);
             restored += 1;
@@ -3821,6 +3985,11 @@ impl RustyScpApp {
                             egui::TextEdit::singleline(&mut dlg.proxy_pass_input)
                                 .password(true),
                         );
+                        ui.end_row();
+                    }
+                    if matches!(dlg.proto_sel, Protocol::Ftp | Protocol::Ftps) {
+                        let pasv_label = self.t("session_dialog.ftp_passive");
+                        ui.checkbox(&mut dlg.ftp_passive, pasv_label);
                         ui.end_row();
                     }
                 });
@@ -4641,6 +4810,118 @@ impl RustyScpApp {
         }
         self.editor_pending = Some(remote.clone());
         self.sessions[active].remote_send(RemoteCmd::ReadFile { remote });
+    }
+
+    /// Spawns the configured external editor on a local path.
+    /// Supports editor commands with arguments ("code -w").
+    fn spawn_editor(&self, path: &Path) -> Result<(), String> {
+        let editor = {
+            let e = self.external_editor.trim();
+            if e.is_empty() {
+                #[cfg(windows)]
+                { "notepad" }
+                #[cfg(target_os = "macos")]
+                { "open" }
+                #[cfg(all(not(windows), not(target_os = "macos")))]
+                { "xdg-open" }
+            } else {
+                e
+            }
+        };
+        let quoted = format!("\"{}\"", path.display());
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", &format!("{editor} {quoted}")]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &format!("{editor} {}", shell_quote(&path.display().to_string()))]);
+            c
+        };
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("{editor}: {e}"))
+    }
+
+    /// Opens the current selection in the external editor (WinSCP
+    /// "Edit in external editor"). Remote files are fetched to a temp
+    /// copy and re-uploaded automatically when the file changes.
+    fn open_external_editor(&mut self, active: usize) {
+        // Local selection wins when the local pane has focus.
+        if self.pane_focus == PaneFocus::Local {
+            let local = self.local_selected.clone();
+            if let Some(name) = local.first() {
+                let path = self.sessions[active].local_path.join(name);
+                match self.spawn_editor(&path) {
+                    Ok(()) => self.log(self.tf(
+                        "log.ext_editor_opened",
+                        &[("name", name.as_str())],
+                    )),
+                    Err(err) => self.log(format!(
+                        "{}: {err}",
+                        self.t("log.ext_editor_failed")
+                    )),
+                }
+            }
+            return;
+        }
+        // Remote selection: fetch then open.
+        let Some(name) = self.remote_selected.first().cloned() else {
+            return;
+        };
+        if !self.sessions[active].remote_connected() {
+            return;
+        }
+        let remote = if self.sessions[active].remote_path.ends_with('/') {
+            format!("{}{}", self.sessions[active].remote_path, name)
+        } else {
+            format!("{}/{}", self.sessions[active].remote_path, name)
+        };
+        let tmp_dir = std::env::temp_dir().join("rustyscp_ext");
+        let tmp = tmp_dir.join(format!(
+            "{}_{}",
+            name.rsplit('/').next().unwrap_or("file"),
+            std::process::id()
+        ));
+        self.ext_pending = Some((active, remote.clone(), tmp, name));
+        self.sessions[active].remote_send(RemoteCmd::ReadFile { remote });
+    }
+
+    /// Polls temp files opened in the external editor and uploads them
+    /// back to the server when they change (WinSCP behaviour).
+    fn poll_external_editors(&mut self) {
+        if self.ext_watch.is_empty() {
+            return;
+        }
+        let mut uploads: Vec<(usize, PathBuf, String)> = Vec::new();
+        self.ext_watch.retain_mut(|w| {
+            if w.session >= self.sessions.len()
+                || !self.sessions[w.session].remote_connected()
+            {
+                return false;
+            }
+            let Ok(meta) = std::fs::metadata(&w.tmp) else {
+                return false;
+            };
+            let mtime = meta.modified().ok();
+            if mtime != w.last_mtime {
+                w.last_mtime = mtime;
+                uploads.push((w.session, w.tmp.clone(), w.remote.clone()));
+            }
+            true
+        });
+        for (sess, tmp, remote) in uploads {
+            self.log(self.tf("editor.uploading_ext", &[("name", &remote)]));
+            self.sessions[sess].remote_send(RemoteCmd::UploadTo {
+                tid: 0,
+                local: tmp,
+                remote,
+                resume: false,
+            });
+        }
     }
 
     fn editor_save(&mut self) {

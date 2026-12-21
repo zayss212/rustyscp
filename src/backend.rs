@@ -79,6 +79,9 @@ pub struct ConnectParams {
     pub proxy: Option<ProxyParams>,
     /// Request OpenSSH agent forwarding on SSH connections.
     pub agent_forward: bool,
+    /// FTP passive mode (PASV). False selects active mode (PORT/EPRT);
+    /// only meaningful for FTP/FTPS sessions.
+    pub ftp_passive: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1133,6 +1136,7 @@ fn clone_connect_params(p: &ConnectParams) -> ConnectParams {
         auth: p.auth.clone(),
         proxy: p.proxy.clone(),
         agent_forward: p.agent_forward,
+        ftp_passive: p.ftp_passive,
     }
 }
 
@@ -2573,6 +2577,9 @@ fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
                         })
                 });
             }
+            if !p.ftp_passive {
+                ftp = ftp.active_mode(std::time::Duration::from_secs(30));
+            }
             ftp.login(&p.user, &password)?;
             ftp.transfer_type(suppaftp::types::FileType::Binary)?;
             Ok(FtpConn::Tls(ftp))
@@ -2590,6 +2597,9 @@ fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
                             ))
                         })
                 });
+            }
+            if !p.ftp_passive {
+                ftp = ftp.active_mode(std::time::Duration::from_secs(30));
             }
             ftp.login(&p.user, &password)?;
             ftp.transfer_type(suppaftp::types::FileType::Binary)?;

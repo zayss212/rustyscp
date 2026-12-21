@@ -48,6 +48,8 @@ pub struct Site {
     /// Resolved from the keyring like `password`; never written plainly
     /// unless no keyring backend is available.
     pub proxy_password: Option<String>,
+    /// FTP passive mode; false selects active mode (PORT/EPRT).
+    pub ftp_passive: bool,
 }
 
 impl Site {
@@ -86,6 +88,7 @@ impl Site {
             auth,
             proxy: self.proxy_params(),
             agent_forward: false,
+            ftp_passive: self.ftp_passive,
         }
     }
 
@@ -284,6 +287,7 @@ pub fn load_sites() -> Vec<Site> {
             proxy_port,
             proxy_user: get("ProxyUser"),
             proxy_password,
+            ftp_passive: get("FtpPassive") != "0",
         });
     }
     sites.sort_by(|a, b| a.full_name().cmp(&b.full_name()));
@@ -345,6 +349,9 @@ pub fn save_sites(sites: &[Site]) {
                     out.push_str(&format!("ProxyPassword={}\n", ini_escape(pp)));
                 }
             }
+        }
+        if !site.ftp_passive {
+            out.push_str("FtpPassive=0\n");
         }
     }
     let _ = std::fs::write(&path, out);
@@ -415,6 +422,7 @@ pub fn import_winscp_ini(path: &std::path::Path) -> Result<Vec<Site>, String> {
                 .get("ProxyPassword")
                 .map(|p| ini_unescape(p))
                 .filter(|p| !p.is_empty()),
+            ftp_passive: get("FtpPassive") != "0",
         });
     }
     Ok(sites)
