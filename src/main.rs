@@ -211,6 +211,32 @@ fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
+/// Last path component of a remote ('/'-separated) path.
+fn remote_base_name(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .to_string()
+}
+
+/// Recursive filesystem copy used by local-to-local paste.
+fn fs_copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            fs_copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
 fn click_select(selected: &mut Vec<String>, name: &str, ctrl: bool) {
     if ctrl {
         if let Some(pos) = selected.iter().position(|n| n == name) {
@@ -370,6 +396,10 @@ struct RustyScpApp {
     agent_forward_input: bool,
     /// Synchronized browse: remote directory follows the local one.
     sync_browse: bool,
+    /// WinSCP-style clipboard: copied files waiting for a paste.
+    clipboard: Option<Clipboard>,
+    /// Pane that currently owns the keyboard focus (copy/paste target).
+    pane_focus: PaneFocus,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -472,6 +502,22 @@ enum AuthKind {
     Password,
     PrivateKey,
     Agent,
+}
+
+/// Which pane currently receives copy/paste commands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneFocus {
+    Local,
+    Remote,
+}
+
+/// Files copied with Ctrl+C, resolved to absolute locations.
+#[derive(Clone)]
+enum Clipboard {
+    /// Absolute local paths.
+    Local(Vec<PathBuf>),
+    /// (full remote path, is_dir) pairs.
+    Remote(Vec<(String, bool)>),
 }
 
 struct ActiveTransfer {
@@ -692,6 +738,8 @@ impl RustyScpApp {
             proxy_pass_input: String::new(),
             agent_forward_input: false,
             sync_browse: i18n::load_pref("SyncBrowse").as_deref() == Some("1"),
+            clipboard: None,
+            pane_focus: PaneFocus::Remote,
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -1379,6 +1427,7 @@ impl RustyScpApp {
                     );
                     let resp = drag.response;
                     if resp.clicked() {
+                        self.pane_focus = PaneFocus::Local;
                         let ctrl = ui.input(|i| i.modifiers.ctrl);
                         if item.is_dir {
                             let s = &mut self.sessions[active];
@@ -1583,6 +1632,7 @@ impl RustyScpApp {
                     );
                     let resp = drag.response;
                     if resp.clicked() {
+                        self.pane_focus = PaneFocus::Remote;
                         let ctrl = ui.input(|i| i.modifiers.ctrl);
                         if item.is_dir {
                             let new_path = full_remote.clone();
@@ -1689,6 +1739,149 @@ impl RustyScpApp {
             self.send_xfer(active, cmd);
         }
         self.remote_selected.clear();
+    }
+
+    /// Ctrl+C: copy the selection of the focused pane to the clipboard.
+    fn clipboard_copy(&mut self, active: usize) {
+        match self.pane_focus {
+            PaneFocus::Remote => {
+                if !self.sessions[active].remote_connected() {
+                    return;
+                }
+                if self.remote_selected.is_empty() {
+                    self.log(self.t("log.no_remote_selected"));
+                    return;
+                }
+                let dir = self.sessions[active].remote_path.clone();
+                let items: Vec<(String, bool)> = self
+                    .remote_selected
+                    .iter()
+                    .map(|n| {
+                        let full = join_remote(&dir, n);
+                        let is_dir = self.sessions[active]
+                            .remote_items
+                            .iter()
+                            .any(|it| it.name == *n && it.is_dir);
+                        (full, is_dir)
+                    })
+                    .collect();
+                self.clipboard = Some(Clipboard::Remote(items));
+                self.log(self.tf("log.copied", &[("n", &self.remote_selected.len().to_string())]));
+            }
+            PaneFocus::Local => {
+                if self.local_selected.is_empty() {
+                    self.log(self.t("log.no_local_selected"));
+                    return;
+                }
+                let dir = self.sessions[active].local_path.clone();
+                let items = self
+                    .local_selected
+                    .iter()
+                    .map(|n| dir.join(n))
+                    .collect();
+                self.clipboard = Some(Clipboard::Local(items));
+                self.log(self.tf("log.copied", &[("n", &self.local_selected.len().to_string())]));
+            }
+        }
+    }
+
+    /// Ctrl+V: paste the clipboard into the focused pane's directory.
+    fn clipboard_paste(&mut self, active: usize) {
+        let Some(cb) = self.clipboard.clone() else {
+            self.log(self.t("log.clipboard_empty"));
+            return;
+        };
+        match (self.pane_focus, cb) {
+            // Local files -> remote directory: upload each item.
+            (PaneFocus::Remote, Clipboard::Local(paths)) => {
+                if !self.sessions[active].remote_connected() {
+                    return;
+                }
+                let dest = self.sessions[active].remote_path.clone();
+                for local in paths {
+                    let is_dir = local.is_dir();
+                    self.log(self.tf("log.upload", &[
+                        ("local", &local.display().to_string()),
+                        ("dir", &dest),
+                    ]));
+                    let tid = self.alloc_tid();
+                    let cmd = RemoteCmd::Upload {
+                        tid,
+                        local,
+                        remote_dir: dest.clone(),
+                        is_dir,
+                        resume: self.xfer_resume,
+                        include: self.xfer_include.clone(),
+                        exclude: self.xfer_exclude.clone(),
+                    };
+                    self.send_xfer(active, cmd);
+                }
+            }
+            // Remote files -> remote directory: server-side copy.
+            (PaneFocus::Remote, Clipboard::Remote(items)) => {
+                if !self.sessions[active].remote_connected() {
+                    return;
+                }
+                let dest = self.sessions[active].remote_path.clone();
+                for (from, is_dir) in items {
+                    let name = remote_base_name(&from);
+                    let to = join_remote(&dest, &name);
+                    if to == from {
+                        continue;
+                    }
+                    self.log(self.tf("log.remote_copy", &[("from", &from), ("to", &to)]));
+                    self.sessions[active].remote_send(RemoteCmd::CopyRemote {
+                        from,
+                        to,
+                        is_dir,
+                    });
+                }
+            }
+            // Remote files -> local directory: download each item.
+            (PaneFocus::Local, Clipboard::Remote(items)) => {
+                let dest = self.sessions[active].local_path.clone();
+                for (remote, is_dir) in items {
+                    let name = remote_base_name(&remote);
+                    let local = if is_dir { dest.clone() } else { dest.join(&name) };
+                    self.log(self.tf("log.download", &[("remote", &remote), ("local", &local.display().to_string())]));
+                    let tid = self.alloc_tid();
+                    let cmd = RemoteCmd::Download {
+                        tid,
+                        remote,
+                        local,
+                        is_dir,
+                        resume: self.xfer_resume,
+                        include: self.xfer_include.clone(),
+                        exclude: self.xfer_exclude.clone(),
+                    };
+                    self.send_xfer(active, cmd);
+                }
+            }
+            // Local files -> local directory: filesystem copy.
+            (PaneFocus::Local, Clipboard::Local(paths)) => {
+                let dest = self.sessions[active].local_path.clone();
+                for src in paths {
+                    let Some(name) = src.file_name().map(|n| n.to_os_string()) else {
+                        continue;
+                    };
+                    let target = dest.join(&name);
+                    if src == target {
+                        continue;
+                    }
+                    match fs_copy_recursive(&src, &target) {
+                        Ok(()) => self.log(self.tf("log.local_copied", &[
+                            ("src", &src.display().to_string()),
+                            ("dst", &target.display().to_string()),
+                        ])),
+                        Err(e) => self.log(self.tf("log.local_copy_err", &[
+                            ("src", &src.display().to_string()),
+                            ("err", &e.to_string()),
+                        ])),
+                    }
+                }
+                self.sessions[active].refresh_local();
+            }
+        }
     }
 
     fn upload_local_selection(&mut self, active: usize) {
@@ -3016,6 +3209,33 @@ impl RustyScpApp {
             return;
         }
         let active = self.active;
+        let ctrl_key = |k: egui::Key| ui.input(|i| i.modifiers.ctrl && i.key_pressed(k));
+        if ctrl_key(egui::Key::C) {
+            self.clipboard_copy(active);
+        } else if ctrl_key(egui::Key::V) {
+            self.clipboard_paste(active);
+        } else if ctrl_key(egui::Key::A) {
+            // Select all items of the focused pane.
+            match self.pane_focus {
+                PaneFocus::Local => {
+                    self.local_selected = self.sessions[active]
+                        .local_items
+                        .iter()
+                        .map(|it| it.name.clone())
+                        .collect();
+                }
+                PaneFocus::Remote => {
+                    self.remote_selected = self.sessions[active]
+                        .remote_items
+                        .iter()
+                        .map(|it| it.name.clone())
+                        .collect();
+                }
+            }
+        } else if ctrl_key(egui::Key::X) {
+            // Cut behaves like copy for now (no post-transfer delete yet).
+            self.clipboard_copy(active);
+        } else {
         let key = |k: egui::Key| ui.input(|i| i.key_pressed(k));
         if key(egui::Key::F5) {
             // Copy: remote selection downloads, local selection uploads.
@@ -3067,6 +3287,7 @@ impl RustyScpApp {
                     input: name,
                 });
             }
+        }
         }
     }
 
