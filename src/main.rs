@@ -1,5 +1,6 @@
 mod backend;
 mod i18n;
+mod site_manager;
 
 use backend::{
     AuthMethod, ConnectParams, HostKeyQuery, Protocol, RemoteCmd, RemoteEntry, RemoteEvent,
@@ -265,6 +266,14 @@ struct RustyScpApp {
     key_path_input: String,
     key_pass_input: String,
     status_message: String,
+    // Site Manager
+    sites: Vec<site_manager::Site>,
+    site_manager_open: bool,
+    site_dialog: Option<SiteDialog>,
+    /// Index into `sites` picked in the session dialog combo (usize::MAX = none).
+    site_pick: usize,
+    /// Selected site in the Site Manager tree.
+    site_sel: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,6 +300,98 @@ struct OpDialog {
     /// Remote path the operation applies to (dir for Mkdir, file for Rename/Chmod).
     path: String,
     input: String,
+}
+
+/// Site Manager edit dialog state (new or existing site).
+enum SiteAction {
+    Login(usize),
+    New,
+    Edit(usize),
+    Duplicate(usize),
+    Delete(usize),
+    Import,
+}
+
+struct SiteDialog {
+    /// Index into `sites` when editing; None when creating.
+    index: Option<usize>,
+    name: String,
+    folder: String,
+    proto_sel: Protocol,
+    port_input: String,
+    host_input: String,
+    user_input: String,
+    auth_kind: AuthKind,
+    pass_input: String,
+    key_path_input: String,
+    key_pass_input: String,
+    local_dir_input: String,
+    desc_input: String,
+    color_input: String,
+}
+
+impl SiteDialog {
+    fn blank(name: &str) -> Self {
+        Self {
+            index: None,
+            name: name.to_string(),
+            folder: String::new(),
+            proto_sel: Protocol::Sftp,
+            port_input: Protocol::Sftp.default_port().to_string(),
+            host_input: String::new(),
+            user_input: String::new(),
+            auth_kind: AuthKind::Password,
+            pass_input: String::new(),
+            key_path_input: String::new(),
+            key_pass_input: String::new(),
+            local_dir_input: String::new(),
+            desc_input: String::new(),
+            color_input: String::new(),
+        }
+    }
+
+    fn from_site(index: usize, site: &site_manager::Site) -> Self {
+        Self {
+            index: Some(index),
+            name: site.name.clone(),
+            folder: site.folder.clone(),
+            proto_sel: site.protocol,
+            port_input: site.port.to_string(),
+            host_input: site.host.clone(),
+            user_input: site.user.clone(),
+            auth_kind: match site.auth {
+                site_manager::SiteAuth::Password => AuthKind::Password,
+                site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
+            },
+            pass_input: site.password.clone().unwrap_or_default(),
+            key_path_input: site.key_path.clone(),
+            key_pass_input: site.key_passphrase.clone().unwrap_or_default(),
+            local_dir_input: site.local_dir.clone(),
+            desc_input: site.description.clone(),
+            color_input: site.color.clone(),
+        }
+    }
+
+    fn to_site(&self) -> site_manager::Site {
+        site_manager::Site {
+            name: self.name.trim().to_string(),
+            folder: self.folder.trim().replace('\\', "/"),
+            protocol: self.proto_sel,
+            host: self.host_input.trim().to_string(),
+            port: self.port_input.trim().parse().unwrap_or_else(|_| self.proto_sel.default_port()),
+            user: self.user_input.trim().to_string(),
+            auth: match self.auth_kind {
+                AuthKind::Password => site_manager::SiteAuth::Password,
+                AuthKind::PrivateKey => site_manager::SiteAuth::PrivateKey,
+            },
+            password: if self.pass_input.is_empty() { None } else { Some(self.pass_input.clone()) },
+            key_path: self.key_path_input.trim().to_string(),
+            key_passphrase: if self.key_pass_input.is_empty() { None } else { Some(self.key_pass_input.clone()) },
+            local_dir: self.local_dir_input.trim().to_string(),
+            description: self.desc_input.trim().to_string(),
+            color: self.color_input.trim().to_string(),
+        }
+    }
 }
 
 impl RustyScpApp {
@@ -321,6 +422,11 @@ impl RustyScpApp {
             key_path_input: String::new(),
             key_pass_input: String::new(),
             status_message: tr(lang, "general.status_ready"),
+            sites: site_manager::load_sites(),
+            site_manager_open: false,
+            site_dialog: None,
+            site_pick: usize::MAX,
+            site_sel: None,
         }
     }
 
@@ -515,6 +621,28 @@ impl RustyScpApp {
                     if ui.button(&self.t("session_menu.reopen")).clicked() {
                         self.open_session_dialog = true;
                         ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(&self.t("session_menu.site_manager")).clicked() {
+                        self.site_manager_open = true;
+                        ui.close();
+                    }
+                    if ui.button(&self.t("session_menu.import_sites")).clicked() {
+                        ui.close();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("WinSCP.ini", &["ini"])
+                            .pick_file()
+                        {
+                            match site_manager::import_winscp_ini(&path) {
+                                Ok(imported) => {
+                                    let n = imported.len();
+                                    site_manager::merge_sites(&mut self.sites, imported);
+                                    site_manager::save_sites(&self.sites);
+                                    self.log(self.tf("log.sites_imported", &[("n", &n.to_string()), ("path", &path.display().to_string())]));
+                                }
+                                Err(err) => self.log(format!("Import failed: {err}")),
+                            }
+                        }
                     }
                 });
                 ui.menu_button(&self.t("menu.options"), |ui| {
@@ -1094,6 +1222,54 @@ impl RustyScpApp {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     egui::Grid::new("session_grid").num_columns(2).show(ui, |ui| {
+                        // Saved-site picker: selecting one fills the form.
+                        ui.label(self.t("session_dialog.site"));
+                        {
+                            let site_names: Vec<String> =
+                                self.sites.iter().map(|s| s.full_name()).collect();
+                            let selected = if self.site_pick < self.sites.len() {
+                                self.sites[self.site_pick].full_name()
+                            } else {
+                                self.t("session_dialog.site_none")
+                            };
+                            egui::ComboBox::from_id_salt("site_pick")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            self.site_pick == usize::MAX,
+                                            self.t("session_dialog.site_none"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.site_pick = usize::MAX;
+                                    }
+                                    for (i, name) in site_names.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(self.site_pick == i, name)
+                                            .clicked()
+                                        {
+                                            self.site_pick = i;
+                                            let site = self.sites[i].clone();
+                                            self.session_name_input = site.name.clone();
+                                            self.host_input = site.host.clone();
+                                            self.user_input = site.user.clone();
+                                            self.proto_sel = site.protocol;
+                                            self.port_input = site.port.to_string();
+                                            self.auth_kind = match site.auth {
+                                                site_manager::SiteAuth::Password => AuthKind::Password,
+                                                site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
+                                            };
+                                            self.pass_input =
+                                                site.password.clone().unwrap_or_default();
+                                            self.key_path_input = site.key_path.clone();
+                                            self.key_pass_input =
+                                                site.key_passphrase.clone().unwrap_or_default();
+                                        }
+                                    }
+                                });
+                        }
+                        ui.end_row();
                         ui.label(self.t("session_dialog.name"));
                         ui.text_edit_singleline(&mut self.session_name_input);
                         ui.end_row();
@@ -1339,6 +1515,339 @@ impl RustyScpApp {
             } else if cancelled {
                 self.op_dialog = None;
             }
+        }
+
+        // ----- Site Manager + site edit dialogs -----
+        self.site_manager_ui(ctx);
+        self.site_dialog_ui(ctx);
+    }
+
+    /// Prefill the session dialog from a saved site (WinSCP "Login").
+    fn fill_session_from_site(&mut self, site: &site_manager::Site) {
+        self.session_name_input = site.name.clone();
+        self.host_input = site.host.clone();
+        self.user_input = site.user.clone();
+        self.proto_sel = site.protocol;
+        self.port_input = site.port.to_string();
+        self.auth_kind = match site.auth {
+            site_manager::SiteAuth::Password => AuthKind::Password,
+            site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
+        };
+        self.pass_input = site.password.clone().unwrap_or_default();
+        self.key_path_input = site.key_path.clone();
+        self.key_pass_input = site.key_passphrase.clone().unwrap_or_default();
+        self.site_pick = self
+            .sites
+            .iter()
+            .position(|s| s.full_name() == site.full_name())
+            .unwrap_or(usize::MAX);
+        self.open_session_dialog = true;
+    }
+
+    fn save_sites(&mut self) {
+        site_manager::save_sites(&self.sites);
+    }
+
+    // ----- Site Manager window -----
+    fn site_manager_ui(&mut self, ctx: &egui::Context) {
+        if !self.site_manager_open {
+            return;
+        }
+        let mut open = true;
+        let mut close_requested = false;
+        let mut action: Option<SiteAction> = None;
+        egui::Window::new(self.t("site_manager.title"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([560.0, 420.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Site tree grouped by folder.
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            if self.sites.is_empty() {
+                                ui.label(self.t("site_manager.empty"));
+                            }
+                            // Collect folder -> site indices (folders sorted).
+                            let mut folders: std::collections::BTreeMap<String, Vec<usize>> =
+                                std::collections::BTreeMap::new();
+                            for (i, site) in self.sites.iter().enumerate() {
+                                folders
+                                    .entry(site.folder.clone())
+                                    .or_default()
+                                    .push(i);
+                            }
+                            for (folder, idxs) in folders {
+                                if folder.is_empty() {
+                                    for i in idxs {
+                                        self.site_row(ui, i);
+                                    }
+                                } else {
+                                    egui::CollapsingHeader::new(
+                                        egui::RichText::new(&folder).strong(),
+                                    )
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        ui.indent("site_folder", |ui| {
+                                            for i in idxs {
+                                                self.site_row(ui, i);
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.strong(self.t("site_manager.actions"));
+                        ui.add_space(4.0);
+                        if ui
+                            .button(self.t("site_manager.login"))
+                            .clicked()
+                        {
+                            if let Some(i) = self.site_sel {
+                                action = Some(SiteAction::Login(i));
+                            }
+                        }
+                        if ui.button(self.t("site_manager.new")).clicked() {
+                            action = Some(SiteAction::New);
+                        }
+                        if ui
+                            .button(self.t("site_manager.edit"))
+                            .clicked()
+                        {
+                            if let Some(i) = self.site_sel {
+                                action = Some(SiteAction::Edit(i));
+                            }
+                        }
+                        if ui
+                            .button(self.t("site_manager.duplicate"))
+                            .clicked()
+                        {
+                            if let Some(i) = self.site_sel {
+                                action = Some(SiteAction::Duplicate(i));
+                            }
+                        }
+                        if ui
+                            .button(self.t("site_manager.delete"))
+                            .clicked()
+                        {
+                            if let Some(i) = self.site_sel {
+                                action = Some(SiteAction::Delete(i));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(self.t("site_manager.import")).clicked() {
+                            action = Some(SiteAction::Import);
+                        }
+                        ui.add_space(8.0);
+                        if ui.button(self.t("common.close")).clicked() {
+                            close_requested = true;
+                        }
+                    });
+                });
+            });
+        if !open || close_requested {
+            self.site_manager_open = false;
+        }
+        match action {
+            Some(SiteAction::Login(i)) => {
+                let site = self.sites[i].clone();
+                self.fill_session_from_site(&site);
+            }
+            Some(SiteAction::New) => {
+                self.site_dialog = Some(SiteDialog::blank(&self.t("site_dialog.default_name")));
+            }
+            Some(SiteAction::Edit(i)) => {
+                self.site_dialog = Some(SiteDialog::from_site(i, &self.sites[i]));
+            }
+            Some(SiteAction::Duplicate(i)) => {
+                let mut site = self.sites[i].clone();
+                site.name = format!("{} copy", site.name);
+                self.sites.push(site);
+                self.sites.sort_by(|a, b| a.full_name().cmp(&b.full_name()));
+                self.save_sites();
+            }
+            Some(SiteAction::Delete(i)) => {
+                let site = self.sites.remove(i);
+                site_manager::delete_site_credentials(&site);
+                self.site_sel = None;
+                self.save_sites();
+            }
+            Some(SiteAction::Import) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("WinSCP.ini", &["ini"])
+                    .pick_file()
+                {
+                    match site_manager::import_winscp_ini(&path) {
+                        Ok(imported) => {
+                            let n = imported.len();
+                            site_manager::merge_sites(&mut self.sites, imported);
+                            self.save_sites();
+                            self.log(self.tf("log.sites_imported", &[("n", &n.to_string()), ("path", &path.display().to_string())]));
+                        }
+                        Err(err) => self.log(format!("Import failed: {err}")),
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn site_row(&mut self, ui: &mut egui::Ui, i: usize) {
+        let site = &self.sites[i];
+        let label = if site.folder.is_empty() {
+            site.full_name()
+        } else {
+            format!("  {}", site.name)
+        };
+        let proto = site.protocol.label();
+        let text = format!("{label}  ({proto} — {}@{})", site.user, site.host);
+        if ui.selectable_label(self.site_sel == Some(i), text).clicked() {
+            self.site_sel = Some(i);
+        }
+    }
+
+    // ----- Site edit dialog -----
+    fn site_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.site_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let title = if dlg.index.is_some() {
+            self.t("site_dialog.title_edit")
+        } else {
+            self.t("site_dialog.title_new")
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("site_grid").num_columns(2).show(ui, |ui| {
+                    ui.label(self.t("site_dialog.name"));
+                    ui.text_edit_singleline(&mut dlg.name);
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.folder"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.folder)
+                            .hint_text(self.t("site_dialog.folder_hint")),
+                    );
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.host"));
+                    ui.text_edit_singleline(&mut dlg.host_input);
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.protocol"));
+                    ui.horizontal(|ui| {
+                        for p in [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps] {
+                            if ui.selectable_label(dlg.proto_sel == p, p.label()).clicked() {
+                                dlg.proto_sel = p;
+                                dlg.port_input = p.default_port().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.port"));
+                    ui.text_edit_singleline(&mut dlg.port_input);
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.user"));
+                    ui.text_edit_singleline(&mut dlg.user_input);
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.auth"));
+                    ui.horizontal(|ui| {
+                        for (kind, label) in [
+                            (AuthKind::Password, self.t("session_dialog.auth_password")),
+                            (AuthKind::PrivateKey, self.t("session_dialog.auth_private_key")),
+                        ] {
+                            if ui.selectable_label(dlg.auth_kind == kind, label).clicked() {
+                                dlg.auth_kind = kind;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    match dlg.auth_kind {
+                        AuthKind::Password => {
+                            ui.label(self.t("site_dialog.password"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.pass_input).password(true),
+                            );
+                        }
+                        AuthKind::PrivateKey => {
+                            ui.label(self.t("site_dialog.key_file"));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.key_path_input)
+                                        .hint_text(self.t("session_dialog.key_hint")),
+                                );
+                                if ui.button(self.t("site_dialog.browse")).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                        dlg.key_path_input = path.display().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(self.t("site_dialog.passphrase"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.key_pass_input).password(true),
+                            );
+                        }
+                    }
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.local_dir"));
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut dlg.local_dir_input);
+                        if ui.button(self.t("site_dialog.browse")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                dlg.local_dir_input = path.display().to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.description"));
+                    ui.text_edit_singleline(&mut dlg.desc_input);
+                    ui.end_row();
+                    ui.label(self.t("site_dialog.color"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.color_input)
+                            .hint_text(self.t("site_dialog.color_hint")),
+                    );
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("common.ok")).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button(self.t("common.cancel")).clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if !open {
+            cancelled = true;
+        }
+        if confirmed {
+            let site = dlg.to_site();
+            if site.name.is_empty() {
+                self.log(self.t("site_dialog.name_required"));
+            } else {
+                match dlg.index {
+                    Some(i) => {
+                        self.sites[i] = site;
+                    }
+                    None => self.sites.push(site),
+                }
+                self.sites.sort_by(|a, b| a.full_name().cmp(&b.full_name()));
+                self.save_sites();
+            }
+        }
+        if !cancelled {
+            self.site_dialog = Some(dlg);
         }
     }
 

@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 eframe = "0.38"
 egui = "0.38"
+keyring = "3"
 native-tls = "0.2.18"
+rfd = "0.15"
 russh = { version = "0.66.2", default-features = false, features = [
     "flate2",
     "ring",
