@@ -368,6 +368,8 @@ struct RustyScpApp {
     proxy_user_input: String,
     proxy_pass_input: String,
     agent_forward_input: bool,
+    /// Synchronized browse: remote directory follows the local one.
+    sync_browse: bool,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -689,6 +691,7 @@ impl RustyScpApp {
             proxy_user_input: String::new(),
             proxy_pass_input: String::new(),
             agent_forward_input: false,
+            sync_browse: i18n::load_pref("SyncBrowse").as_deref() == Some("1"),
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -1018,6 +1021,11 @@ impl RustyScpApp {
                         self.open_sync_dialog();
                         ui.close();
                     }
+                    let sync_label = self.t("commands_menu.sync_browse");
+                    if ui.checkbox(&mut self.sync_browse, sync_label).changed() {
+                        i18n::save_pref("SyncBrowse", if self.sync_browse { "1" } else { "0" });
+                        ui.close();
+                    }
                     if ui.button(&self.t("xfer.settings")).clicked() {
                         self.xfer_dialog = true;
                         ui.close();
@@ -1204,6 +1212,25 @@ impl RustyScpApp {
         });
     }
 
+    /// Synchronized browse: mirror the local directory on the remote
+    /// side. The local path is normalized (drive letter stripped,
+    /// separators converted to '/') and used as the remote path.
+    fn sync_browse_remote(&mut self, active: usize) {
+        if !self.sync_browse || !self.sessions[active].remote_connected() {
+            return;
+        }
+        let local = self.sessions[active].local_path.clone();
+        let mut s = local.to_string_lossy().replace('\\', "/");
+        if s.len() >= 2 && s.as_bytes()[1] == b':' {
+            s = s[2..].to_string();
+        }
+        if !s.starts_with('/') {
+            s = format!("/{s}");
+        }
+        self.log(self.tf("log.sync_browse", &[("path", &s)]));
+        self.sessions[active].remote_list_dir(&s);
+    }
+
     // ----- Path bars -----
     fn path_bars(&mut self, ui: &mut egui::Ui) {
         let active = self.active;
@@ -1221,6 +1248,7 @@ impl RustyScpApp {
                         let s = &mut self.sessions[active];
                         if s.local_path.pop() {
                             s.refresh_local();
+                            self.sync_browse_remote(active);
                         }
                     }
                     self.path_edit = local_path.to_string_lossy().to_string();
@@ -1236,6 +1264,7 @@ impl RustyScpApp {
                         if new_path.is_dir() {
                             s.local_path = new_path;
                             s.refresh_local();
+                            self.sync_browse_remote(active);
                         } else {
                             self.log(self.tf("log.invalid_path", &[("path", self.path_edit.trim())]));
                         }
@@ -1289,6 +1318,7 @@ impl RustyScpApp {
                     let s = &mut self.sessions[self.active];
                     s.local_path = root;
                     s.refresh_local();
+                    self.sync_browse_remote(self.active);
                 }
             }
             ui.separator();
@@ -1355,6 +1385,7 @@ impl RustyScpApp {
                             s.local_path = s.local_path.join(&item.name);
                             s.refresh_local();
                             self.local_selected.clear();
+                            self.sync_browse_remote(active);
                         } else {
                             click_select(&mut self.local_selected, &item.name, ctrl);
                             self.status_message =
