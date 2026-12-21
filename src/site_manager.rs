@@ -17,6 +17,8 @@ pub enum SiteAuth {
     PrivateKey,
     /// Authenticate with a key held by the local SSH agent.
     Agent,
+    /// Keyboard-interactive auth (PAM, 2FA, OTP prompts).
+    KeyboardInteractive,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +76,7 @@ impl Site {
                 passphrase: self.key_passphrase.clone(),
             },
             SiteAuth::Agent => AuthMethod::Agent,
+            SiteAuth::KeyboardInteractive => AuthMethod::KeyboardInteractive,
         };
         ConnectParams {
             protocol: self.protocol,
@@ -250,6 +253,7 @@ pub fn load_sites() -> Vec<Site> {
         let auth = match get("Auth").to_lowercase().as_str() {
             "key" | "privatekey" => SiteAuth::PrivateKey,
             "agent" => SiteAuth::Agent,
+            "keyboard-interactive" | "ki" => SiteAuth::KeyboardInteractive,
             _ => SiteAuth::Password,
         };
         let password = keyring_get(&site_key)
@@ -304,6 +308,7 @@ pub fn save_sites(sites: &[Site]) {
             SiteAuth::Password => "password",
             SiteAuth::PrivateKey => "key",
             SiteAuth::Agent => "agent",
+            SiteAuth::KeyboardInteractive => "keyboard-interactive",
         }));
         if let Some(pw) = &site.password {
             if site.auth == SiteAuth::Password {

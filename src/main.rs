@@ -55,6 +55,8 @@ struct Session {
     tab_color: Option<egui::Color32>,
     remote_loading: bool,
     pending_hostkey: Option<HostKeyQuery>,
+    /// Pending keyboard-interactive auth prompts.
+    pending_ki: Option<KiPrompt>,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -77,6 +79,7 @@ impl Session {
             tab_color: None,
             remote_loading: false,
             pending_hostkey: None,
+            pending_ki: None,
             local_items,
             remote_items: Vec::new(),
             last_remote_stat: None,
@@ -108,6 +111,7 @@ impl Session {
         self.remote_path.clear();
         self.conn_params = None;
         self.pending_hostkey = None;
+        self.pending_ki = None;
     }
 
     fn remote_send(&self, cmd: RemoteCmd) {
@@ -502,6 +506,16 @@ enum AuthKind {
     Password,
     PrivateKey,
     Agent,
+    KeyboardInteractive,
+}
+
+/// Pending keyboard-interactive authentication prompts.
+struct KiPrompt {
+    name: String,
+    instructions: String,
+    /// (prompt text, echo allowed) pairs.
+    prompts: Vec<(String, bool)>,
+    answers: Vec<String>,
 }
 
 /// Which pane currently receives copy/paste commands.
@@ -637,6 +651,7 @@ impl SiteDialog {
                 site_manager::SiteAuth::Password => AuthKind::Password,
                 site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
                 site_manager::SiteAuth::Agent => AuthKind::Agent,
+                site_manager::SiteAuth::KeyboardInteractive => AuthKind::KeyboardInteractive,
             },
             pass_input: site.password.clone().unwrap_or_default(),
             key_path_input: site.key_path.clone(),
@@ -664,6 +679,7 @@ impl SiteDialog {
                 AuthKind::Password => site_manager::SiteAuth::Password,
                 AuthKind::PrivateKey => site_manager::SiteAuth::PrivateKey,
                 AuthKind::Agent => site_manager::SiteAuth::Agent,
+                AuthKind::KeyboardInteractive => site_manager::SiteAuth::KeyboardInteractive,
             },
             password: if self.pass_input.is_empty() { None } else { Some(self.pass_input.clone()) },
             key_path: self.key_path_input.trim().to_string(),
@@ -816,6 +832,14 @@ impl RustyScpApp {
                     }
                     RemoteEvent::HostKeyQuery(q) => {
                         self.sessions[i].pending_hostkey = Some(q);
+                    }
+                    RemoteEvent::KiPrompt { name, instructions, prompts } => {
+                        self.sessions[i].pending_ki = Some(KiPrompt {
+                            name,
+                            instructions,
+                            prompts,
+                            answers: Vec::new(),
+                        });
                     }
                     RemoteEvent::OpDone { description, result } => {
                         match result {
@@ -2307,6 +2331,7 @@ impl RustyScpApp {
                                                 site_manager::SiteAuth::Password => AuthKind::Password,
                                                 site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
                                                 site_manager::SiteAuth::Agent => AuthKind::Agent,
+                                                site_manager::SiteAuth::KeyboardInteractive => AuthKind::KeyboardInteractive,
                                             };
                                             self.pass_input =
                                                 site.password.clone().unwrap_or_default();
@@ -2399,8 +2424,11 @@ impl RustyScpApp {
                                 (AuthKind::Password, self.t("session_dialog.auth_password")),
                                 (AuthKind::PrivateKey, self.t("session_dialog.auth_private_key")),
                                 (AuthKind::Agent, self.t("session_dialog.auth_agent")),
+                                (AuthKind::KeyboardInteractive, self.t("session_dialog.auth_ki")),
                             ] {
-                                if !ssh_auth && kind == AuthKind::Agent {
+                                if !ssh_auth
+                                    && matches!(kind, AuthKind::Agent | AuthKind::KeyboardInteractive)
+                                {
                                     continue;
                                 }
                                 if ui.selectable_label(self.auth_kind == kind, label).clicked() {
@@ -2429,7 +2457,7 @@ impl RustyScpApp {
                                         .password(true),
                                 );
                             }
-                            AuthKind::Agent => {}
+                            AuthKind::Agent | AuthKind::KeyboardInteractive => {}
                         }
                         ui.end_row();
                         if matches!(self.proto_sel, Protocol::Sftp | Protocol::Scp) {
@@ -2469,6 +2497,9 @@ impl RustyScpApp {
                                         },
                                     },
                                     AuthKind::Agent if ssh_auth => AuthMethod::Agent,
+                                    AuthKind::KeyboardInteractive if ssh_auth => {
+                                        AuthMethod::KeyboardInteractive
+                                    }
                                     _ => AuthMethod::Password(self.pass_input.clone()),
                                 };
                                 let mut s = Session::new(&name);
@@ -2550,6 +2581,71 @@ impl RustyScpApp {
                     let _ = r.hostkey_tx.send(trust);
                 }
                 self.sessions[idx].pending_hostkey = None;
+            }
+        }
+
+        // ----- Keyboard-interactive authentication dialog -----
+        if let Some(idx) = self.sessions.iter().position(|s| s.pending_ki.is_some()) {
+            let mut submit = false;
+            let mut cancel = false;
+            {
+                let title = self.t("ki_dialog.title");
+                let ok_label = self.t("common.ok");
+                let cancel_label = self.t("common.cancel");
+                let mut open = true;
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        let ki = self.sessions[idx].pending_ki.as_mut().unwrap();
+                        if ki.answers.len() != ki.prompts.len() {
+                            ki.answers = vec![String::new(); ki.prompts.len()];
+                        }
+                        if !ki.name.is_empty() {
+                            ui.strong(&ki.name);
+                        }
+                        if !ki.instructions.is_empty() {
+                            ui.small(&ki.instructions);
+                        }
+                        ui.add_space(6.0);
+                        let prompts = ki.prompts.clone();
+                        for (i, (prompt, echo)) in prompts.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(prompt);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ki.answers[i])
+                                        .password(!echo)
+                                        .desired_width(220.0),
+                                );
+                            });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(ok_label).clicked() {
+                                submit = true;
+                            }
+                            if ui.button(cancel_label).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if !open {
+                    cancel = true;
+                }
+            }
+            if submit || cancel {
+                if let Some(ki) = self.sessions[idx].pending_ki.take() {
+                    let answers = if submit {
+                        ki.answers
+                    } else {
+                        vec![String::new(); ki.prompts.len()]
+                    };
+                    if let Some(r) = &self.sessions[idx].remote {
+                        let _ = r.ki_tx.send(answers);
+                    }
+                }
             }
         }
 
@@ -2675,6 +2771,7 @@ impl RustyScpApp {
             site_manager::SiteAuth::Password => AuthKind::Password,
             site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
             site_manager::SiteAuth::Agent => AuthKind::Agent,
+            site_manager::SiteAuth::KeyboardInteractive => AuthKind::KeyboardInteractive,
         };
         self.pass_input = site.password.clone().unwrap_or_default();
         self.key_path_input = site.key_path.clone();
@@ -2716,6 +2813,9 @@ impl RustyScpApp {
                     passphrase.clone().unwrap_or_default(),
                 ),
                 AuthMethod::Agent => ("agent", String::new(), String::new(), String::new()),
+                AuthMethod::KeyboardInteractive => {
+                    ("ki", String::new(), String::new(), String::new())
+                }
             };
             lines.push(format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -2779,6 +2879,7 @@ impl RustyScpApp {
                     passphrase: site_manager::keyring_get_account(&format!("workspacek:{i}")),
                 },
                 "agent" => AuthMethod::Agent,
+                "ki" => AuthMethod::KeyboardInteractive,
                 _ => AuthMethod::Password(
                     site_manager::keyring_get_account(&format!("workspace:{i}"))
                         .unwrap_or_default(),
@@ -2927,7 +3028,9 @@ impl RustyScpApp {
                         .map(|p| !p.is_empty())
                         .unwrap_or(false),
                     site_manager::SiteAuth::PrivateKey => !site.key_path.is_empty(),
-                    site_manager::SiteAuth::Agent => true,
+                    site_manager::SiteAuth::Agent | site_manager::SiteAuth::KeyboardInteractive => {
+                        true
+                    }
                 };
                 if has_secret {
                     let params = site.to_params();
@@ -3061,8 +3164,11 @@ impl RustyScpApp {
                             (AuthKind::Password, self.t("session_dialog.auth_password")),
                             (AuthKind::PrivateKey, self.t("session_dialog.auth_private_key")),
                             (AuthKind::Agent, self.t("session_dialog.auth_agent")),
+                            (AuthKind::KeyboardInteractive, self.t("session_dialog.auth_ki")),
                         ] {
-                            if !ssh_auth && kind == AuthKind::Agent {
+                            if !ssh_auth
+                                && matches!(kind, AuthKind::Agent | AuthKind::KeyboardInteractive)
+                            {
                                 continue;
                             }
                             if ui.selectable_label(dlg.auth_kind == kind, label).clicked() {
@@ -3097,7 +3203,7 @@ impl RustyScpApp {
                                 egui::TextEdit::singleline(&mut dlg.key_pass_input).password(true),
                             );
                         }
-                        AuthKind::Agent => {}
+                        AuthKind::Agent | AuthKind::KeyboardInteractive => {}
                     }
                     ui.end_row();
                     ui.label(self.t("site_dialog.local_dir"));

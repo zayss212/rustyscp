@@ -64,6 +64,8 @@ pub enum AuthMethod {
     },
     /// Authenticate with a key held by the local SSH agent.
     Agent,
+    /// Keyboard-interactive auth (PAM, 2FA, OTP prompts).
+    KeyboardInteractive,
 }
 
 #[derive(Clone)]
@@ -210,6 +212,13 @@ pub enum RemoteEvent {
     ExecOut { text: String, stderr: bool },
     /// Remote command finished with its exit code (negative on signal/none).
     ExecDone { code: i32 },
+    /// Keyboard-interactive authentication asks for user input.
+    KiPrompt {
+        name: String,
+        instructions: String,
+        /// (prompt text, echo allowed) pairs.
+        prompts: Vec<(String, bool)>,
+    },
     Log(String),
     Closed,
 }
@@ -219,17 +228,20 @@ pub struct RemoteHandle {
     pub evt_rx: Receiver<RemoteEvent>,
     /// Send `true` to trust the pending host key, `false` to reject.
     pub hostkey_tx: Sender<bool>,
+    /// Answer to a pending keyboard-interactive auth prompt.
+    pub ki_tx: Sender<Vec<String>>,
 }
 
 pub fn spawn_remote() -> RemoteHandle {
     let (cmd_tx, cmd_rx) = channel::<RemoteCmd>();
     let (evt_tx, evt_rx) = channel::<RemoteEvent>();
     let (hostkey_tx, hostkey_rx) = channel::<bool>();
+    let (ki_tx, ki_rx) = channel::<Vec<String>>();
     thread::Builder::new()
         .name("rustyscp-remote".into())
-        .spawn(move || worker(cmd_rx, evt_tx, hostkey_rx))
+        .spawn(move || worker(cmd_rx, evt_tx, hostkey_rx, ki_rx))
         .expect("failed to spawn remote worker thread");
-    RemoteHandle { cmd_tx, evt_rx, hostkey_tx }
+    RemoteHandle { cmd_tx, evt_rx, hostkey_tx, ki_tx }
 }
 
 // ---------------- Worker internals ----------------
@@ -349,7 +361,12 @@ enum Conn {
     Dav(Box<DavConn>),
 }
 
-fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: Receiver<bool>) {
+fn worker(
+    cmd_rx: Receiver<RemoteCmd>,
+    evt_tx: Sender<RemoteEvent>,
+    hostkey_rx: Receiver<bool>,
+    ki_rx: Receiver<Vec<String>>,
+) {
     let mut conn: Option<Conn> = None;
     let mut hostkey_rx = Some(hostkey_rx);
     // Kept for opening extra FTP control connections for transfers.
@@ -382,10 +399,10 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     Protocol::Sftp | Protocol::Scp => {
                         let hk_rx = hostkey_rx.take().unwrap_or_else(|| channel().1);
                         let res = if params.protocol == Protocol::Sftp {
-                            sftp_connect(&params, hk_rx, evt_tx.clone())
+                            sftp_connect(&params, hk_rx, evt_tx.clone(), &ki_rx)
                                 .map(|c| Conn::Sftp(Box::new(c)))
                         } else {
-                            scp_connect(&params, hk_rx, evt_tx.clone())
+                            scp_connect(&params, hk_rx, evt_tx.clone(), &ki_rx)
                                 .map(|c| Conn::Scp(Box::new(c)))
                         };
                         match res {
@@ -1173,6 +1190,7 @@ fn ssh_connect(
     p: &ConnectParams,
     hostkey_rx: Receiver<bool>,
     evt_tx: Sender<RemoteEvent>,
+    ki_rx: &Receiver<Vec<String>>,
     want_sftp: bool,
 ) -> Result<
     (
@@ -1214,12 +1232,18 @@ fn ssh_connect(
         .map_err(|_| "SSH connect timed out".to_string())?
         .map_err(|e| format!("SSH connect: {e}"))?;
 
-        // Authentication: password or private key.
-        let authed = match &p.auth {
-            AuthMethod::Password(password) => session
-                .authenticate_password(&p.user, password)
-                .await
-                .map_err(|e| format!("auth: {e}"))?,
+        // Authentication: password, private key, agent or
+        // keyboard-interactive. Each arm resolves to `()` on success.
+        match &p.auth {
+            AuthMethod::Password(password) => {
+                let r = session
+                    .authenticate_password(&p.user, password)
+                    .await
+                    .map_err(|e| format!("auth: {e}"))?;
+                if !r.success() {
+                    return Err("Authentication failed".to_string());
+                }
+            }
             AuthMethod::PrivateKey { path, passphrase } => {
                 let key = russh::keys::load_secret_key(path, passphrase.as_deref())
                     .map_err(|e| format!("load key {path}: {e}"))?;
@@ -1237,10 +1261,13 @@ fn ssh_connect(
                     Arc::new(key),
                     hash_alg,
                 );
-                session
+                let r = session
                     .authenticate_publickey(&p.user, key)
                     .await
-                    .map_err(|e| format!("pubkey auth: {e}"))?
+                    .map_err(|e| format!("pubkey auth: {e}"))?;
+                if !r.success() {
+                    return Err("Authentication failed".to_string());
+                }
             }
             AuthMethod::Agent => {
                 let mut agent = connect_ssh_agent()
@@ -1253,7 +1280,7 @@ fn ssh_connect(
                 if ids.is_empty() {
                     return Err("SSH agent has no identities".to_string());
                 }
-                let mut authed = None;
+                let mut ok = false;
                 for id in ids {
                     let res = match id {
                         russh::keys::agent::AgentIdentity::PublicKey { key, .. } => {
@@ -1292,20 +1319,58 @@ fn ssh_connect(
                     };
                     match res {
                         Ok(r) if r.success() => {
-                            authed = Some(r);
+                            ok = true;
                             break;
                         }
                         _ => continue,
                     }
                 }
-                match authed {
-                    Some(r) => r,
-                    None => return Err("agent auth failed".to_string()),
+                if !ok {
+                    return Err("agent auth failed".to_string());
                 }
             }
-        };
-        if !authed.success() {
-            return Err("Authentication failed".to_string());
+            AuthMethod::KeyboardInteractive => {
+                use russh::client::KeyboardInteractiveAuthResponse as Ki;
+                let mut resp = session
+                    .authenticate_keyboard_interactive_start(&p.user, None)
+                    .await
+                    .map_err(|e| format!("ki-auth: {e}"))?;
+                loop {
+                    match resp {
+                        Ki::Success => break,
+                        Ki::Failure { .. } => {
+                            return Err("Authentication failed".to_string());
+                        }
+                        Ki::InfoRequest {
+                            name,
+                            instructions,
+                            prompts,
+                        } => {
+                            let plist: Vec<(String, bool)> = prompts
+                                .iter()
+                                .map(|pr| (pr.prompt.clone(), pr.echo))
+                                .collect();
+                            let _ = evt_tx.send(RemoteEvent::KiPrompt {
+                                name,
+                                instructions,
+                                prompts: plist.clone(),
+                            });
+                            let answers = ki_rx.recv_timeout(Duration::from_secs(120)).map_err(
+                                |_| "keyboard-interactive prompt timed out".to_string(),
+                            )?;
+                            if answers.len() != plist.len() {
+                                return Err(
+                                    "keyboard-interactive: answer count mismatch".to_string()
+                                );
+                            }
+                            resp = session
+                                .authenticate_keyboard_interactive_respond(answers)
+                                .await
+                                .map_err(|e| format!("ki-auth: {e}"))?;
+                        }
+                    }
+                }
+            }
         }
 
         // OpenSSH agent forwarding: ask the server to accept forwarding
@@ -1340,8 +1405,9 @@ fn sftp_connect(
     p: &ConnectParams,
     hostkey_rx: Receiver<bool>,
     evt_tx: Sender<RemoteEvent>,
+    ki_rx: &Receiver<Vec<String>>,
 ) -> Result<SftpConn, String> {
-    let (rt, handle, sftp) = ssh_connect(p, hostkey_rx, evt_tx, true)?;
+    let (rt, handle, sftp) = ssh_connect(p, hostkey_rx, evt_tx, ki_rx, true)?;
     Ok(SftpConn {
         rt,
         handle,
@@ -1355,8 +1421,9 @@ fn scp_connect(
     p: &ConnectParams,
     hostkey_rx: Receiver<bool>,
     evt_tx: Sender<RemoteEvent>,
+    ki_rx: &Receiver<Vec<String>>,
 ) -> Result<ScpConn, String> {
-    let (rt, handle, _) = ssh_connect(p, hostkey_rx, evt_tx, false)?;
+    let (rt, handle, _) = ssh_connect(p, hostkey_rx, evt_tx, ki_rx, false)?;
     Ok(ScpConn { rt, handle })
 }
 
@@ -2304,7 +2371,9 @@ fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
     })?;
     let password = match &p.auth {
         AuthMethod::Password(pw) => pw.clone(),
-        AuthMethod::Agent | AuthMethod::PrivateKey { .. } => String::new(),
+        AuthMethod::Agent
+        | AuthMethod::KeyboardInteractive
+        | AuthMethod::PrivateKey { .. } => String::new(),
     };
     match p.protocol {
         Protocol::Ftps => {
@@ -3553,7 +3622,9 @@ fn dav_connect(p: &ConnectParams) -> Result<DavConn, String> {
     let base = format!("{scheme}://{hostname}{port}{base_path}");
     let password = match &p.auth {
         AuthMethod::Password(pw) => pw.clone(),
-        AuthMethod::PrivateKey { .. } | AuthMethod::Agent => {
+        AuthMethod::PrivateKey { .. }
+        | AuthMethod::Agent
+        | AuthMethod::KeyboardInteractive => {
             return Err("WebDAV only supports password authentication".into())
         }
     };
