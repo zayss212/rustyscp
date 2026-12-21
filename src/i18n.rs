@@ -139,17 +139,34 @@ pub fn load_lang() -> Lang {
 }
 
 pub fn save_lang(lang: Lang) {
+    save_pref("Language", lang.code());
+}
+
+/// Read a `key=value` preference from config.ini.
+pub fn load_pref(key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(lang_file()).ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix(&format!("{key}=")) {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Write a `key=value` preference, preserving the other keys.
+pub fn save_pref(key: &str, value: &str) {
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
-    // Preserve other keys if the file exists.
+    let prefix = format!("{key}=");
     let mut lines: Vec<String> = std::fs::read_to_string(lang_file())
         .map(|c| {
             c.lines()
-                .filter(|l| !l.trim_start().starts_with("Language="))
+                .filter(|l| !l.trim_start().starts_with(&prefix))
                 .map(|l| l.to_string())
                 .collect()
         })
         .unwrap_or_default();
-    lines.push(format!("Language={}", lang.code()));
+    lines.push(format!("{key}={value}"));
     let _ = std::fs::write(lang_file(), lines.join("\n") + "\n");
 }

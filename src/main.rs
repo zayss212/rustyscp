@@ -264,6 +264,11 @@ struct RustyScpApp {
     xfer_resume: bool,
     xfer_include: String,
     xfer_exclude: String,
+    // Preferences dialog (persisted in config.ini)
+    prefs_open: bool,
+    pref_theme: egui::ThemePreference,
+    pref_show_hidden: bool,
+    pref_confirm_delete: bool,
     op_dialog: Option<OpDialog>,
     path_edit: String,
     remote_edit: String,
@@ -514,9 +519,17 @@ impl RustyScpApp {
             queued_cmds: HashMap::new(),
             next_tid: 1,
             xfer_dialog: false,
-            xfer_resume: true,
-            xfer_include: String::new(),
-            xfer_exclude: String::new(),
+            xfer_resume: i18n::load_pref("XferResume").as_deref() != Some("0"),
+            xfer_include: i18n::load_pref("XferInclude").unwrap_or_default(),
+            xfer_exclude: i18n::load_pref("XferExclude").unwrap_or_default(),
+            prefs_open: false,
+            pref_theme: match i18n::load_pref("Theme").as_deref() {
+                Some("dark") => egui::ThemePreference::Dark,
+                Some("light") => egui::ThemePreference::Light,
+                _ => egui::ThemePreference::System,
+            },
+            pref_show_hidden: i18n::load_pref("ShowHidden").as_deref() != Some("0"),
+            pref_confirm_delete: i18n::load_pref("ConfirmDelete").as_deref() != Some("0"),
             op_dialog: None,
             path_edit: String::new(),
             remote_edit: String::new(),
@@ -753,6 +766,7 @@ impl RustyScpApp {
 
 impl eframe::App for RustyScpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.ctx().set_theme(self.pref_theme);
         self.poll_remote_events();
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         self.keyboard_shortcuts(ui);
@@ -770,7 +784,7 @@ impl eframe::App for RustyScpApp {
         egui::CentralPanel::default().show(ui, |ui| {
             self.file_panes(ui);
         });
-        if !self.active_transfers.is_empty() {
+        if !self.active_transfers.is_empty() || !self.finished_transfers.is_empty() {
             egui::Panel::bottom("transfers").show(ui, |ui| {
                 self.transfers_panel(ui);
             });
@@ -903,7 +917,7 @@ impl RustyScpApp {
                     });
                     ui.separator();
                     if ui.button(&self.t("options_menu.preferences")).clicked() {
-                        self.log(self.t("log.prefs_stub"));
+                        self.prefs_open = true;
                         ui.close();
                     }
                 });
@@ -1090,6 +1104,9 @@ impl RustyScpApp {
                 ui.end_row();
                 for i in 0..self.sessions[active].local_items.len() {
                     let item = self.sessions[active].local_items[i].clone();
+                    if !self.pref_show_hidden && item.name.starts_with('.') {
+                        continue;
+                    }
                     let selected = self.local_selected.iter().any(|n| *n == item.name);
                     let label = if item.is_dir {
                         format!("📁 {}", item.name)
@@ -1623,9 +1640,81 @@ impl RustyScpApp {
             self.xfer_resume = resume;
             self.xfer_include = include.trim().to_string();
             self.xfer_exclude = exclude.trim().to_string();
+            i18n::save_pref("XferResume", if self.xfer_resume { "1" } else { "0" });
+            i18n::save_pref("XferInclude", &self.xfer_include);
+            i18n::save_pref("XferExclude", &self.xfer_exclude);
             self.xfer_dialog = false;
         } else {
             self.xfer_dialog = open && !cancel;
+        }
+    }
+
+    /// Preferences dialog (WinSCP "Preferences > Interface/Commander").
+    fn prefs_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.prefs_open {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let mut theme = self.pref_theme;
+        let mut show_hidden = self.pref_show_hidden;
+        let mut confirm_delete = self.pref_confirm_delete;
+        let title = self.t("prefs.title");
+        let l_theme = self.t("prefs.theme");
+        let l_theme_sys = self.t("prefs.theme_system");
+        let l_theme_light = self.t("prefs.theme_light");
+        let l_theme_dark = self.t("prefs.theme_dark");
+        let l_hidden = self.t("prefs.show_hidden");
+        let l_confirm = self.t("prefs.confirm_delete");
+        let l_interface = self.t("prefs.interface");
+        let l_commander = self.t("prefs.commander");
+        let l_ok = self.t("common.ok");
+        let l_cancel = self.t("common.cancel");
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(l_interface);
+                ui.horizontal(|ui| {
+                    ui.label(l_theme);
+                    egui::ComboBox::from_id_salt("pref_theme")
+                        .selected_text(match theme {
+                            egui::ThemePreference::System => l_theme_sys.clone(),
+                            egui::ThemePreference::Light => l_theme_light.clone(),
+                            egui::ThemePreference::Dark => l_theme_dark.clone(),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut theme, egui::ThemePreference::System, l_theme_sys);
+                            ui.selectable_value(&mut theme, egui::ThemePreference::Light, l_theme_light);
+                            ui.selectable_value(&mut theme, egui::ThemePreference::Dark, l_theme_dark);
+                        });
+                });
+                ui.checkbox(&mut show_hidden, l_hidden);
+                ui.add_space(6.0);
+                ui.label(l_commander);
+                ui.checkbox(&mut confirm_delete, l_confirm);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(l_ok).clicked() {
+                        apply = true;
+                    }
+                    if ui.button(l_cancel).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if apply {
+            self.pref_theme = theme;
+            self.pref_show_hidden = show_hidden;
+            self.pref_confirm_delete = confirm_delete;
+            i18n::save_pref("Theme", theme.name());
+            i18n::save_pref("ShowHidden", if show_hidden { "1" } else { "0" });
+            i18n::save_pref("ConfirmDelete", if confirm_delete { "1" } else { "0" });
+            self.prefs_open = false;
+        } else {
+            self.prefs_open = open && !cancel;
         }
     }
 
@@ -2006,6 +2095,7 @@ impl RustyScpApp {
         self.sync_dialog_ui(ctx);
         self.editor_ui(ctx);
         self.xfer_settings_dialog(ctx);
+        self.prefs_dialog_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -2461,6 +2551,9 @@ impl RustyScpApp {
         }
         if !paths.is_empty() && self.sessions[active].remote_connected() {
             self.confirm_delete = Some(ConfirmDelete { remote: true, paths });
+            if !self.pref_confirm_delete {
+                self.execute_confirm_delete();
+            }
             return;
         }
         // Local selection.
@@ -2473,6 +2566,9 @@ impl RustyScpApp {
         }
         if !local_paths.is_empty() {
             self.confirm_delete = Some(ConfirmDelete { remote: false, paths: local_paths });
+            if !self.pref_confirm_delete {
+                self.execute_confirm_delete();
+            }
         }
     }
 
