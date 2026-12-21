@@ -1,3 +1,6 @@
+mod backend;
+
+use backend::{ConnectParams, Protocol, RemoteCmd, RemoteEntry, RemoteEvent, RemoteHandle};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +40,9 @@ struct Session {
     local_path: PathBuf,
     remote_path: String,
     connected: bool,
+    remote: Option<RemoteHandle>,
+    remote_proto: String,
+    remote_loading: bool,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -51,6 +57,9 @@ impl Session {
             local_path,
             remote_path: String::new(),
             connected: false,
+            remote: None,
+            remote_proto: String::new(),
+            remote_loading: false,
             local_items,
             remote_items: Vec::new(),
         }
@@ -58,6 +67,90 @@ impl Session {
 
     fn refresh_local(&mut self) {
         self.local_items = read_local_dir(&self.local_path);
+    }
+
+    fn connect_remote(&mut self, params: ConnectParams) {
+        self.remote = Some(backend::spawn_remote());
+        self.remote_proto = params.protocol.label().to_string();
+        self.connected = false;
+        self.remote_loading = true;
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(RemoteCmd::Connect(params));
+        }
+    }
+
+    fn disconnect_remote(&mut self) {
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(RemoteCmd::Disconnect);
+        }
+        self.remote = None;
+        self.connected = false;
+        self.remote_items.clear();
+        self.remote_path.clear();
+    }
+
+    fn remote_list_dir(&mut self, path: &str) {
+        self.remote_path = path.to_string();
+        self.remote_loading = true;
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(RemoteCmd::ListDir(path.to_string()));
+        }
+    }
+
+    fn remote_connected(&self) -> bool {
+        self.remote.is_some() && self.connected
+    }
+
+    fn poll_remote_events(&mut self, log: &mut dyn FnMut(String)) {
+        let mut events = Vec::new();
+        if let Some(remote) = &self.remote {
+            while let Ok(evt) = remote.evt_rx.try_recv() {
+                events.push(evt);
+            }
+        }
+        for evt in events {
+            match evt {
+                RemoteEvent::Connected { cwd, proto } => {
+                    self.connected = true;
+                    self.remote_loading = false;
+                    self.remote_proto = proto.to_string();
+                    self.remote_path = cwd;
+                    self.remote_items.clear();
+                    log(format!("Connected via {proto} to {}", self.name));
+                    self.remote_list_dir(&self.remote_path.clone());
+                }
+                RemoteEvent::ConnectFailed(err) => {
+                    self.remote_loading = false;
+                    self.disconnect_remote();
+                    log(format!("Connection failed: {err}"));
+                }
+                RemoteEvent::ListDir { path, result } => {
+                    self.remote_loading = false;
+                    match result {
+                        Ok(entries) => {
+                            self.remote_items = entries.iter().map(remote_entry_to_item).collect();
+                            if !path.is_empty() {
+                                self.remote_path = path;
+                            }
+                        }
+                        Err(err) => log(format!("LIST failed: {err}")),
+                    }
+                }
+                RemoteEvent::Log(msg) => log(msg),
+                RemoteEvent::Closed => {
+                    self.disconnect_remote();
+                }
+            }
+        }
+    }
+}
+
+fn remote_entry_to_item(e: &RemoteEntry) -> FileItem {
+    FileItem {
+        name: e.name.clone(),
+        is_dir: e.is_dir,
+        size: e.size,
+        modified: e.modified.map(fmt_date),
     }
 }
 
@@ -114,6 +207,14 @@ fn format_size(size: u64) -> String {
     }
 }
 
+fn remote_parent(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => trimmed[..i].to_string(),
+    }
+}
+
 fn drive_letters() -> Vec<(String, PathBuf)> {
     #[cfg(windows)]
     {
@@ -149,20 +250,14 @@ struct RustyScpApp {
     host_input: String,
     user_input: String,
     pass_input: String,
+    proto_sel: Protocol,
+    port_input: String,
     status_message: String,
 }
 
 impl RustyScpApp {
     fn new() -> Self {
-        let mut s = Session::new("Session locale");
-        s.remote_path = "/home/user".to_string();
-        s.connected = true;
-        s.remote_items = vec![
-            FileItem { name: "documents".into(), is_dir: true, size: 0, modified: Some("15/11/2025 09:12".into()) },
-            FileItem { name: "downloads".into(), is_dir: true, size: 0, modified: Some("02/12/2025 18:45".into()) },
-            FileItem { name: "backup.tar.gz".into(), is_dir: false, size: 104_857_600, modified: Some("20/12/2025 22:03".into()) },
-            FileItem { name: ".bashrc".into(), is_dir: false, size: 3_100, modified: Some("01/01/2025 12:00".into()) },
-        ];
+        let s = Session::new("Session locale");
         Self {
             sessions: vec![s],
             active: 0,
@@ -180,13 +275,29 @@ impl RustyScpApp {
             host_input: String::new(),
             user_input: String::new(),
             pass_input: String::new(),
+            proto_sel: Protocol::Sftp,
+            port_input: Protocol::Sftp.default_port().to_string(),
             status_message: "Prêt".into(),
+        }
+    }
+
+    fn poll_remote_events(&mut self) {
+        let log_lines = &mut self.console_lines;
+        for s in &mut self.sessions {
+            s.poll_remote_events(&mut |msg| {
+                log_lines.push(msg);
+                if log_lines.len() > 500 {
+                    log_lines.remove(0);
+                }
+            });
         }
     }
 }
 
 impl eframe::App for RustyScpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_remote_events();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         self.menu_bar(ui);
         self.toolbar(ui);
         self.session_tabs(ui);
@@ -224,20 +335,17 @@ impl RustyScpApp {
                         ui.close();
                     }
                     if ui.button("Dupliquer l'onglet").clicked() {
-                        let clone = Session {
-                            name: format!("{} (copie)", self.sessions[self.active].name),
-                            local_path: self.sessions[self.active].local_path.clone(),
-                            remote_path: self.sessions[self.active].remote_path.clone(),
-                            connected: self.sessions[self.active].connected,
-                            local_items: self.sessions[self.active].local_items.clone(),
-                            remote_items: self.sessions[self.active].remote_items.clone(),
-                        };
+                        let src = &self.sessions[self.active];
+                        let mut clone = Session::new(&format!("{} (copie)", src.name));
+                        clone.local_path = src.local_path.clone();
+                        clone.local_items = src.local_items.clone();
                         self.sessions.push(clone);
                         self.active = self.sessions.len() - 1;
                         ui.close();
                     }
                     if ui.button("Fermer l'onglet").clicked() {
                         if self.sessions.len() > 1 {
+                            self.sessions[self.active].disconnect_remote();
                             self.sessions.remove(self.active);
                             self.active = self.active.min(self.sessions.len() - 1);
                         }
@@ -331,6 +439,7 @@ impl RustyScpApp {
                         self.active = i;
                     }
                     if ui.small_button("×").clicked() && self.sessions.len() > 1 {
+                        self.sessions[i].disconnect_remote();
                         self.sessions.remove(i);
                         self.active = self.active.min(self.sessions.len() - 1);
                         break;
@@ -397,8 +506,11 @@ impl RustyScpApp {
                             .hint_text("Chemin distant…"),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.sessions[active].remote_path = self.remote_edit.trim().to_string();
-                        self.log(format!("cd {}", self.remote_edit));
+                        let target = self.remote_edit.trim().to_string();
+                        if !target.is_empty() {
+                            self.sessions[active].remote_list_dir(&target);
+                            self.log(format!("cd {}", target));
+                        }
                     }
                 });
             });
@@ -481,11 +593,39 @@ impl RustyScpApp {
 
     fn remote_pane(&mut self, ui: &mut egui::Ui) {
         let active = self.active;
-        let connected = self.sessions[active].connected;
+        let connected = self.sessions[active].remote_connected();
         let remote_path = self.sessions[active].remote_path.clone();
-        ui.heading(if connected { "Distant (SFTP)" } else { "Distant — déconnecté" });
+        let loading = self.sessions[active].remote_loading;
+        let proto = self.sessions[active].remote_proto.clone();
+        ui.horizontal(|ui| {
+            ui.heading(if connected {
+                format!("Distant ({proto})")
+            } else if loading {
+                "Distant — connexion…".to_string()
+            } else {
+                "Distant — déconnecté".to_string()
+            });
+            ui.add_space(8.0);
+            if ui.button("↺").on_hover_text("Actualiser").clicked() && connected {
+                let p = self.sessions[active].remote_path.clone();
+                self.sessions[active].remote_list_dir(&p);
+            }
+            if ui.button("⬆").on_hover_text("Dossier parent").clicked() && connected {
+                let p = self.sessions[active].remote_path.clone();
+                let parent = remote_parent(&p);
+                if parent != p {
+                    self.sessions[active].remote_list_dir(&parent);
+                }
+            }
+        });
         ui.separator();
-        if !connected {
+        if loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Chargement…");
+            });
+        }
+        if !connected && !loading {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -495,6 +635,9 @@ impl RustyScpApp {
                     }
                 });
             });
+            return;
+        }
+        if !connected {
             return;
         }
         egui::Grid::new("remote_grid").num_columns(3).striped(true).show(ui, |ui| {
@@ -515,9 +658,14 @@ impl RustyScpApp {
                 if resp.clicked() {
                     if item.is_dir {
                         let s = &mut self.sessions[active];
-                        s.remote_path = format!("{}/{}", s.remote_path.trim_end_matches('/'), item.name);
+                        let new_path = format!(
+                            "{}/{}",
+                            s.remote_path.trim_end_matches('/'),
+                            item.name
+                        );
+                        s.remote_list_dir(&new_path);
                         self.selected_remote = None;
-                        self.log(format!("cd {}/{}", remote_path, item.name));
+                        self.log(format!("cd {}", new_path));
                     } else {
                         self.selected_remote = Some(i);
                     }
@@ -565,8 +713,10 @@ impl RustyScpApp {
             ui.label(&self.status_message);
             ui.separator();
             let s = &self.sessions[self.active];
-            ui.label(if s.connected {
-                format!("{} — {}", s.name, s.remote_path)
+            ui.label(if s.remote_connected() {
+                format!("{} ({}) — {}", s.name, s.remote_proto, s.remote_path)
+            } else if s.remote_loading {
+                format!("{} — connexion…", s.name)
             } else {
                 "Non connecté".to_string()
             });
@@ -590,6 +740,22 @@ impl RustyScpApp {
                         ui.label("Hôte :");
                         ui.text_edit_singleline(&mut self.host_input);
                         ui.end_row();
+                        ui.label("Protocole :");
+                        ui.horizontal(|ui| {
+                            for p in [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps] {
+                                if ui
+                                    .selectable_label(self.proto_sel == p, p.label())
+                                    .clicked()
+                                {
+                                    self.proto_sel = p;
+                                    self.port_input = p.default_port().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Port :");
+                        ui.text_edit_singleline(&mut self.port_input);
+                        ui.end_row();
                         ui.label("Nom d'utilisateur :");
                         ui.text_edit_singleline(&mut self.user_input);
                         ui.end_row();
@@ -600,18 +766,34 @@ impl RustyScpApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
-                            let name = if self.session_name_input.is_empty() {
-                                self.host_input.clone()
+                            let host = self.host_input.trim().to_string();
+                            if host.is_empty() {
+                                self.log("Hôte requis.".to_string());
                             } else {
-                                self.session_name_input.clone()
-                            };
-                            let mut s = Session::new(&name);
-                            s.remote_path = format!("/home/{}", self.user_input);
-                            s.connected = !self.host_input.is_empty();
-                            self.sessions.push(s);
-                            self.active = self.sessions.len() - 1;
-                            self.open_session_dialog = false;
-                            self.log(format!("Session « {} » ouverte.", name));
+                                let port: u16 = self
+                                    .port_input
+                                    .trim()
+                                    .parse()
+                                    .unwrap_or_else(|_| self.proto_sel.default_port());
+                                let name = if self.session_name_input.is_empty() {
+                                    format!("{}@{}", self.user_input, host)
+                                } else {
+                                    self.session_name_input.clone()
+                                };
+                                let mut s = Session::new(&name);
+                                s.remote_path = "/".to_string();
+                                s.connect_remote(ConnectParams {
+                                    protocol: self.proto_sel,
+                                    host: host.clone(),
+                                    port,
+                                    user: self.user_input.clone(),
+                                    password: self.pass_input.clone(),
+                                });
+                                self.sessions.push(s);
+                                self.active = self.sessions.len() - 1;
+                                self.open_session_dialog = false;
+                                self.log(format!("Session « {} » — connexion {}:{}…", name, host, port));
+                            }
                         }
                         if ui.button("Annuler").clicked() {
                             self.open_session_dialog = false;
