@@ -597,6 +597,8 @@ struct RustyScpApp {
     external_editor: String,
     /// PuTTY executable path (empty = "putty" on PATH).
     putty_path: String,
+    /// Transfer speed limit in KiB/s (0 = unlimited, WinSCP "Limit transfer speed").
+    speed_limit_kb: u64,
     last_auto_refresh: std::time::Instant,
     /// Session URL passed on the command line (winscp:// style),
     /// consumed on the first frame.
@@ -936,6 +938,10 @@ impl RustyScpApp {
     fn new() -> Self {
         let lang = i18n::load_lang();
         let s = Session::new(&tr(lang, "general.session_local"));
+        let speed_limit_kb = i18n::load_pref("SpeedLimitKBs")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0u64);
+        backend::set_speed_limit(speed_limit_kb.saturating_mul(1024));
         Self {
             lang,
             sessions: vec![s],
@@ -995,6 +1001,7 @@ impl RustyScpApp {
                 .unwrap_or(0),
             external_editor: i18n::load_pref("ExternalEditor").unwrap_or_default(),
             putty_path: i18n::load_pref("PuttyPath").unwrap_or_default(),
+            speed_limit_kb,
             last_auto_refresh: std::time::Instant::now(),
             cli_url: std::env::args().nth(1),
             cli_remote_path: None,
@@ -2771,6 +2778,7 @@ impl RustyScpApp {
         let mut explorer = self.pref_explorer;
         let mut external_editor = self.external_editor.clone();
         let mut putty_path = self.putty_path.clone();
+        let mut speed_limit = self.speed_limit_kb.to_string();
         let title = self.t("prefs.title");
         let l_theme = self.t("prefs.theme");
         let l_theme_sys = self.t("prefs.theme_system");
@@ -2783,6 +2791,7 @@ impl RustyScpApp {
         let l_autorefresh = self.t("prefs.auto_refresh");
         let l_ext_editor = self.t("prefs.external_editor");
         let l_putty = self.t("prefs.putty_path");
+        let l_speed = self.t("prefs.speed_limit");
         let l_interface = self.t("prefs.interface");
         let l_commander = self.t("prefs.commander");
         let l_explorer = self.t("prefs.explorer");
@@ -2863,6 +2872,15 @@ impl RustyScpApp {
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.label(l_speed);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut speed_limit)
+                            .desired_width(70.0),
+                    );
+                    ui.small(self.t("prefs.speed_limit_hint"));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
                     if ui.button(l_ok).clicked() {
                         apply = true;
                     }
@@ -2880,10 +2898,13 @@ impl RustyScpApp {
             self.pref_explorer = explorer;
             self.external_editor = external_editor.trim().to_string();
             self.putty_path = putty_path.trim().to_string();
+            self.speed_limit_kb = speed_limit.trim().parse().unwrap_or(0);
+            backend::set_speed_limit(self.speed_limit_kb.saturating_mul(1024));
             i18n::save_pref("InterfaceMode", if explorer { "explorer" } else { "commander" });
             i18n::save_pref("AutoRefreshSecs", &self.auto_refresh_secs.to_string());
             i18n::save_pref("ExternalEditor", &self.external_editor);
             i18n::save_pref("PuttyPath", &self.putty_path);
+            i18n::save_pref("SpeedLimitKBs", &self.speed_limit_kb.to_string());
             i18n::save_pref("Theme", theme.name());
             i18n::save_pref("ShowHidden", if show_hidden { "1" } else { "0" });
             i18n::save_pref("ConfirmDelete", if confirm_delete { "1" } else { "0" });

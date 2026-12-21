@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -1071,6 +1071,77 @@ fn join_rel(rel: &str, name: &str) -> String {
     }
 }
 
+// ---------------- Transfer speed limit ----------------
+
+/// Global transfer speed limit in bytes/second (0 = unlimited).
+static SPEED_LIMIT_BPS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the global transfer speed limit (bytes/sec, 0 disables).
+pub fn set_speed_limit(bps: u64) {
+    SPEED_LIMIT_BPS.store(bps, Ordering::Relaxed);
+}
+
+fn speed_limit_bps() -> u64 {
+    SPEED_LIMIT_BPS.load(Ordering::Relaxed)
+}
+
+/// How long a transfer of `done` bytes should have taken at the
+/// configured limit; returns the remaining wait (zero if ahead).
+fn pace_wait(done: u64, started: Instant) -> Duration {
+    let rate = speed_limit_bps();
+    if rate == 0 {
+        return Duration::ZERO;
+    }
+    let expected = Duration::from_secs_f64(done as f64 / rate as f64);
+    expected.saturating_sub(started.elapsed())
+}
+
+/// Paces blocking transfer loops: call after each chunk.
+struct Pace {
+    done: u64,
+    started: Instant,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self { done: 0, started: Instant::now() }
+    }
+    fn add(&mut self, n: u64) {
+        self.done += n;
+        let wait = pace_wait(self.done, self.started);
+        if wait > Duration::ZERO {
+            thread::sleep(wait);
+        }
+    }
+    async fn add_async(&mut self, n: u64) {
+        self.done += n;
+        let wait = pace_wait(self.done, self.started);
+        if wait > Duration::ZERO {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// Reader wrapper that paces reads (used for throttled uploads).
+struct PaceReader<R> {
+    inner: R,
+    pace: Pace,
+}
+
+impl<R: std::io::Read> PaceReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, pace: Pace::new() }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for PaceReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.pace.add(n as u64);
+        Ok(n)
+    }
+}
+
 fn with_conn<T>(
     conn: &mut Option<Conn>,
     f: impl FnOnce(&mut Conn) -> Result<T, String>,
@@ -1701,6 +1772,7 @@ async fn sftp_download(
     };
     let mut buf = vec![0u8; 256 * 1024];
     let mut last_report = Instant::now();
+    let mut pace = Pace::new();
     loop {
         ctl_checkpoint_async(&xfer.state).await?;
         let n = reader
@@ -1713,6 +1785,7 @@ async fn sftp_download(
         std::io::Write::write_all(&mut out, &buf[..n])
             .map_err(|e| format!("write local: {e}"))?;
         done += n as u64;
+        pace.add_async(n as u64).await;
         if last_report.elapsed() > Duration::from_millis(150) {
             last_report = Instant::now();
             let _ = evt.send(RemoteEvent::TransferProgress {
@@ -1922,6 +1995,7 @@ async fn sftp_upload(
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     let mut last_report = Instant::now();
+    let mut pace = Pace::new();
     loop {
         ctl_checkpoint_async(&xfer.state).await?;
         let n = std::io::Read::read(&mut reader, &mut buf)
@@ -1934,6 +2008,7 @@ async fn sftp_upload(
             .await
             .map_err(|e| format!("write {remote}: {e}"))?;
         done += n as u64;
+        pace.add_async(n as u64).await;
         if last_report.elapsed() > Duration::from_millis(150) {
             last_report = Instant::now();
             let _ = evt.send(RemoteEvent::TransferProgress {
@@ -2272,25 +2347,54 @@ async fn scp_recv_dir(
             ))
             .await?;
         } else {
-            // Acknowledge the C record, then read `size` bytes + NUL.
+            // Acknowledge the C record, then stream `size` bytes + NUL.
             rx.ack().await?;
-            let data = rx.read_exact(size as usize).await?;
-            // Consume the source's trailing NUL (its response() read).
-            let _ = rx.byte().await?;
             let child_local = local.join(&name);
             let child_rel = join_rel(rel, &name);
             let mt = pending_mtime.take();
             let write_ok = active && file_mask_ok(include, exclude, &name);
-            if write_ok {
+            let mut out = if write_ok {
                 if let Some(parent) = child_local.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                std::fs::write(&child_local, &data)
-                    .map_err(|e| format!("write {}: {e}", child_local.display()))?;
+                Some(
+                    std::fs::File::create(&child_local)
+                        .map_err(|e| format!("write {}: {e}", child_local.display()))?,
+                )
+            } else {
+                None
+            };
+            let mut remaining = size as usize;
+            let mut file_done = 0u64;
+            let mut pace = Pace::new();
+            let mut last_report = Instant::now();
+            while remaining > 0 {
+                let want = remaining.min(256 * 1024);
+                let chunk = rx.read_exact(want).await?;
+                if let Some(f) = out.as_mut() {
+                    std::io::Write::write_all(f, &chunk)
+                        .map_err(|e| format!("write {}: {e}", child_local.display()))?;
+                }
+                remaining -= chunk.len();
+                file_done += chunk.len() as u64;
+                pace.add_async(chunk.len() as u64).await;
+                if last_report.elapsed() > Duration::from_millis(150) {
+                    last_report = Instant::now();
+                    let _ = evt.send(RemoteEvent::TransferProgress {
+                        tid: xfer.tid,
+                        name: child_rel.clone(),
+                        done: file_done,
+                        total: size,
+                    });
+                }
+            }
+            // Consume the source's trailing NUL (its response() read).
+            let _ = rx.byte().await?;
+            if let Some(f) = out.as_mut() {
+                use std::io::Write;
+                let _ = f.flush();
                 if let Some(mt) = mt {
-                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&child_local) {
-                        let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mt));
-                    }
+                    let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mt));
                 }
                 let _ = evt.send(RemoteEvent::TransferProgress {
                     tid: xfer.tid,
@@ -2405,6 +2509,7 @@ async fn scp_send_entries(
             let mut buf = vec![0u8; 256 * 1024];
             let mut done = 0u64;
             let mut last_report = Instant::now();
+            let mut pace = Pace::new();
             loop {
                 ctl_checkpoint_async(&xfer.state).await?;
                 let n = std::io::Read::read(&mut f, &mut buf)
@@ -2416,6 +2521,7 @@ async fn scp_send_entries(
                     .await
                     .map_err(|e| format!("scp send: {e}"))?;
                 done += n as u64;
+                pace.add_async(n as u64).await;
                 if last_report.elapsed() > Duration::from_millis(150) {
                     last_report = Instant::now();
                     let _ = evt.send(RemoteEvent::TransferProgress {
@@ -2930,6 +3036,7 @@ fn ftp_copy<R: std::io::Read, W: std::io::Write>(
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     let mut last_report = Instant::now();
+    let mut pace = Pace::new();
     loop {
         ctl_checkpoint(&xfer.state)?;
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
@@ -2938,6 +3045,7 @@ fn ftp_copy<R: std::io::Read, W: std::io::Write>(
         }
         writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
+        pace.add(n as u64);
         if last_report.elapsed() > Duration::from_millis(150) {
             last_report = Instant::now();
             let _ = evt.send(RemoteEvent::TransferProgress {
@@ -4055,6 +4163,7 @@ fn dav_download_file(
     let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = offset;
+    let mut pace = Pace::new();
     loop {
         ctl_checkpoint(&xfer.state)?;
         let n = reader.read(&mut buf).map_err(|e| format!("read {remote}: {e}"))?;
@@ -4064,6 +4173,7 @@ fn dav_download_file(
         out.write_all(&buf[..n])
             .map_err(|e| format!("write {}: {e}", local.display()))?;
         done += n as u64;
+        pace.add(n as u64);
         dav_progress(evt, xfer, display, done, total);
     }
     out.flush().ok();
@@ -4101,7 +4211,9 @@ fn dav_upload_file(
     if !conn.auth.is_empty() {
         rb = rb.header("Authorization", conn.auth.as_str());
     }
-    let req = rb.body(file).map_err(|e| format!("PUT {remote}: {e}"))?;
+    let req = rb
+        .body(ureq::SendBody::from_owned_reader(PaceReader::new(file)))
+        .map_err(|e| format!("PUT {remote}: {e}"))?;
     let resp = agent.run(req).map_err(dav_err)?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
