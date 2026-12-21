@@ -40,6 +40,8 @@ struct FileItem {
     is_dir: bool,
     size: u64,
     modified: Option<String>,
+    /// Raw unix timestamp for sorting (display uses `modified`).
+    sort_ts: Option<u64>,
     /// Unix permission bits (remote items only).
     permissions: Option<u32>,
 }
@@ -252,6 +254,7 @@ fn remote_entry_to_item(e: &RemoteEntry) -> FileItem {
         is_dir: e.is_dir,
         size: e.size,
         modified: e.modified.map(fmt_date),
+        sort_ts: e.modified,
         permissions: e.permissions,
     }
 }
@@ -276,18 +279,35 @@ fn read_local_dir(path: &Path) -> Vec<FileItem> {
             let meta = entry.metadata().ok();
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
             let size = if is_dir { 0 } else { meta.as_ref().map(|m| m.len()).unwrap_or(0) };
-            let modified = meta
+            let sort_ts = meta
+                .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| format!("{}", fmt_date(d.as_secs())))
-                .unwrap_or_default();
-            items.push(FileItem { name, is_dir, size, modified: Some(modified), permissions: None });
+                .map(|d| d.as_secs());
+            let modified = sort_ts.map(fmt_date).unwrap_or_default();
+            items.push(FileItem { name, is_dir, size, modified: Some(modified), sort_ts, permissions: None });
         }
     }
     items.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     items
+}
+
+/// Sorts a file listing: directories first, then by the chosen
+/// column (0=name, 1=size, 2=modified, 3=attributes).
+fn sort_file_items(items: &mut [FileItem], col: usize, asc: bool) {
+    items.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let ord = match col {
+                1 => a.size.cmp(&b.size),
+                2 => a.sort_ts.cmp(&b.sort_ts),
+                3 => a.permissions.cmp(&b.permissions),
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            if asc { ord } else { ord.reverse() }
+        })
+    });
 }
 
 fn fmt_date(unix: u64) -> String {
@@ -600,6 +620,11 @@ struct RustyScpApp {
     clipboard: Option<Clipboard>,
     /// Pane that currently owns the keyboard focus (copy/paste target).
     pane_focus: PaneFocus,
+    /// Sort state for the local/remote grids (column + direction).
+    local_sort_col: usize,
+    local_sort_asc: bool,
+    remote_sort_col: usize,
+    remote_sort_asc: bool,
     /// SSH tunnel setup dialog state.
     tunnel_dialog: bool,
     tunnel_local: String,
@@ -1006,6 +1031,10 @@ impl RustyScpApp {
             sync_browse: i18n::load_pref("SyncBrowse").as_deref() == Some("1"),
             clipboard: None,
             pane_focus: PaneFocus::Remote,
+            local_sort_col: 0,
+            local_sort_asc: true,
+            remote_sort_col: 0,
+            remote_sort_asc: true,
             tunnel_dialog: false,
             tunnel_local: String::new(),
             tunnel_remote_host: String::new(),
@@ -1964,16 +1993,30 @@ impl RustyScpApp {
         // Drop zone: accepts "R:<remote path>" payloads dragged from the remote pane.
         let local_path_for_drop = local_path.clone();
         let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
+            let mut items: Vec<FileItem> = self.sessions[active].local_items.clone();
+            items.retain(|it| self.pref_show_hidden || !it.name.starts_with('.'));
+            sort_file_items(&mut items, self.local_sort_col, self.local_sort_asc);
             egui::Grid::new("local_grid").num_columns(3).striped(true).show(ui, |ui| {
-                ui.strong(self.t("pane.col_name"));
-                ui.strong(self.t("pane.col_size"));
-                ui.strong(self.t("pane.col_modified"));
-                ui.end_row();
-                for i in 0..self.sessions[active].local_items.len() {
-                    let item = self.sessions[active].local_items[i].clone();
-                    if !self.pref_show_hidden && item.name.starts_with('.') {
-                        continue;
+                for (col, key) in [
+                    (0usize, "pane.col_name"),
+                    (1, "pane.col_size"),
+                    (2, "pane.col_modified"),
+                ] {
+                    let mut text = self.t(key);
+                    if self.local_sort_col == col {
+                        text.push_str(if self.local_sort_asc { " ▲" } else { " ▼" });
                     }
+                    if ui.selectable_label(false, text).clicked() {
+                        if self.local_sort_col == col {
+                            self.local_sort_asc = !self.local_sort_asc;
+                        } else {
+                            self.local_sort_col = col;
+                            self.local_sort_asc = true;
+                        }
+                    }
+                }
+                ui.end_row();
+                for (i, item) in items.into_iter().enumerate() {
                     let selected = self.local_selected.iter().any(|n| *n == item.name);
                     let label = if item.is_dir {
                         format!("📁 {}", item.name)
@@ -2171,17 +2214,31 @@ impl RustyScpApp {
         let local_path_for_drop = self.sessions[active].local_path.clone();
         let remote_path_for_drop = remote_path.clone();
         let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
+            let mut items: Vec<FileItem> = self.sessions[active].remote_items.clone();
+            items.retain(|it| self.pref_show_hidden || !it.name.starts_with('.'));
+            sort_file_items(&mut items, self.remote_sort_col, self.remote_sort_asc);
             egui::Grid::new("remote_grid").num_columns(4).striped(true).show(ui, |ui| {
-                ui.strong(self.t("pane.col_name"));
-                ui.strong(self.t("pane.col_size"));
-                ui.strong(self.t("pane.col_modified"));
-                ui.strong(self.t("pane.col_attr"));
-                ui.end_row();
-                for i in 0..self.sessions[active].remote_items.len() {
-                    let item = self.sessions[active].remote_items[i].clone();
-                    if !self.pref_show_hidden && item.name.starts_with('.') {
-                        continue;
+                for (col, key) in [
+                    (0usize, "pane.col_name"),
+                    (1, "pane.col_size"),
+                    (2, "pane.col_modified"),
+                    (3, "pane.col_attr"),
+                ] {
+                    let mut text = self.t(key);
+                    if self.remote_sort_col == col {
+                        text.push_str(if self.remote_sort_asc { " ▲" } else { " ▼" });
                     }
+                    if ui.selectable_label(false, text).clicked() {
+                        if self.remote_sort_col == col {
+                            self.remote_sort_asc = !self.remote_sort_asc;
+                        } else {
+                            self.remote_sort_col = col;
+                            self.remote_sort_asc = true;
+                        }
+                    }
+                }
+                ui.end_row();
+                for (i, item) in items.into_iter().enumerate() {
                     let selected = self.remote_selected.iter().any(|n| *n == item.name);
                     let label = if item.is_dir {
                         format!("📁 {}", item.name)
