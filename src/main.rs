@@ -52,6 +52,8 @@ struct Session {
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
+    /// Last STAT result, for the properties dialog.
+    last_remote_stat: Option<RemoteEntry>,
 }
 
 impl Session {
@@ -69,6 +71,7 @@ impl Session {
             pending_hostkey: None,
             local_items,
             remote_items: Vec::new(),
+            last_remote_stat: None,
         }
     }
 
@@ -393,6 +396,28 @@ impl RustyScpApp {
                         }
                     }
                     RemoteEvent::Log(msg) => self.log(msg),
+                    RemoteEvent::Stat { path, result } => {
+                        match result {
+                            Ok(entry) => {
+                                self.sessions[i].last_remote_stat = Some(entry);
+                                let _ = path;
+                            }
+                            Err(err) => self.log(format!("STAT {path}: {err}")),
+                        }
+                    }
+                    RemoteEvent::ExecOut { text, stderr } => {
+                        // Stream remote command output into the console panel.
+                        if !text.is_empty() {
+                            self.console_lines.push(text);
+                            if self.console_lines.len() > 500 {
+                                self.console_lines.remove(0);
+                            }
+                        }
+                        let _ = stderr;
+                    }
+                    RemoteEvent::ExecDone { code } => {
+                        self.log(self.tf("console.exec_done", &[("code", &code.to_string())]));
+                    }
                     RemoteEvent::Closed => {
                         self.sessions[i].disconnect_remote();
                     }
@@ -738,6 +763,7 @@ impl RustyScpApp {
                 self.sessions[active].remote_send(RemoteCmd::Download {
                     remote: remote.to_string(),
                     local,
+                    resume: false,
                 });
             }
         }
@@ -902,6 +928,7 @@ impl RustyScpApp {
                         self.sessions[active].remote_send(RemoteCmd::Download {
                             remote: full_remote.clone(),
                             local,
+                            resume: false,
                         });
                     }
                     ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
@@ -918,6 +945,7 @@ impl RustyScpApp {
                 self.sessions[active].remote_send(RemoteCmd::Upload {
                     local,
                     remote_dir: remote_path_for_drop.clone(),
+                    resume: false,
                 });
             }
         }
@@ -944,7 +972,7 @@ impl RustyScpApp {
             let remote = join_remote(&remote_dir, &name);
             let local = local_dir.join(&name);
             self.log(self.tf("log.download", &[("remote", &remote), ("local", &local.display().to_string())]));
-            self.sessions[active].remote_send(RemoteCmd::Download { remote, local });
+            self.sessions[active].remote_send(RemoteCmd::Download { remote, local, resume: false });
         }
         self.remote_selected.clear();
     }
@@ -970,6 +998,7 @@ impl RustyScpApp {
             self.sessions[active].remote_send(RemoteCmd::Upload {
                 local,
                 remote_dir: remote_dir.clone(),
+                resume: false,
             });
         }
         self.local_selected.clear();
@@ -1028,6 +1057,11 @@ impl RustyScpApp {
             let cmd = self.console_input.trim().to_string();
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !cmd.is_empty() {
                 self.log(format!("> {}", cmd));
+                // Forward the command to the remote shell when connected.
+                let active = self.active;
+                if self.sessions[active].remote_connected() {
+                    self.sessions[active].remote_send(RemoteCmd::Exec { command: cmd });
+                }
                 self.console_input.clear();
             }
         });

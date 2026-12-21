@@ -46,20 +46,28 @@ impl Lang {
     }
 }
 
-/// Parse `key = value` lines; section headers and `#` comments ignored.
+/// Parse `key = value` lines under `[section]` headers; `#` comments
+/// ignored. Keys are stored as `section.key` (WinSCP style).
 fn parse_ini(src: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
+    let mut section = String::new();
     for line in src.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') {
-            continue; // section header — keys are globally unique anyway
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
         }
         if let Some((k, v)) = line.split_once('=') {
             let v = v.trim().replace("\\t", "\t");
-            map.insert(k.trim().to_string(), v);
+            let key = if section.is_empty() {
+                k.trim().to_string()
+            } else {
+                format!("{}.{}", section, k.trim())
+            };
+            map.insert(key, v);
         }
     }
     map

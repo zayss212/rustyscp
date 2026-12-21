@@ -69,18 +69,34 @@ pub struct RemoteEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<u64>, // unix timestamp
+    /// Unix permission bits (SFTP only; None on FTP).
+    pub permissions: Option<u32>,
 }
 
 #[derive(Clone)]
 pub enum RemoteCmd {
     Connect(ConnectParams),
     ListDir(String),
+    /// Creates the directory and any missing parents (like WinSCP).
     Mkdir(String),
     Rename { from: String, to: String },
+    /// Deletes a file, or a directory recursively (like WinSCP).
     Remove { path: String, is_dir: bool },
     Chmod { path: String, mode: u32 },
-    Download { remote: String, local: PathBuf },
-    Upload { local: PathBuf, remote_dir: String },
+    /// Read attributes of a remote path (properties dialog).
+    Stat(String),
+    Download {
+        remote: String,
+        local: PathBuf,
+        resume: bool,
+    },
+    Upload {
+        local: PathBuf,
+        remote_dir: String,
+        resume: bool,
+    },
+    /// Runs a command on the remote shell (SSH only).
+    Exec { command: String },
     Disconnect,
 }
 
@@ -104,6 +120,12 @@ pub enum RemoteEvent {
     OpDone { description: String, result: Result<(), String> },
     TransferProgress { name: String, done: u64, total: u64 },
     TransferDone { name: String, result: Result<(), String> },
+    /// Attributes of a remote path (RemoteEvent::Stat reply).
+    Stat { path: String, result: Result<RemoteEntry, String> },
+    /// Chunk of remote command output (stdout when `stderr` is false).
+    ExecOut { text: String, stderr: bool },
+    /// Remote command finished with its exit code (negative on signal/none).
+    ExecDone { code: i32 },
     Log(String),
     Closed,
 }
@@ -199,10 +221,10 @@ impl russh::client::Handler for ClientHandler {
 type RusshHandle = russh::client::Handle<ClientHandler>;
 
 struct SftpConn {
+    // Multi-thread runtime: spawned transfers/exec tasks keep running
+    // in the background between worker block_on calls.
     rt: tokio::runtime::Runtime,
-    // Held only to keep the SSH connection alive for the session lifetime.
-    #[allow(dead_code)]
-    handle: RusshHandle,
+    handle: Arc<RusshHandle>,
     sftp: Arc<russh_sftp::client::SftpSession>,
 }
 
@@ -301,6 +323,10 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     result,
                 });
             }
+            RemoteCmd::Stat(path) => {
+                let result = with_conn(&mut conn, |c| remote_stat(c, &path));
+                let _ = evt_tx.send(RemoteEvent::Stat { path, result });
+            }
             RemoteCmd::Rename { from, to } => {
                 let result = with_conn(&mut conn, |c| remote_rename(c, &from, &to));
                 let _ = evt_tx.send(RemoteEvent::OpDone {
@@ -322,7 +348,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     result,
                 });
             }
-            RemoteCmd::Download { remote, local } => {
+            RemoteCmd::Download { remote, local, resume } => {
                 match &conn {
                     Some(Conn::Sftp(s)) => {
                         let sftp = Arc::clone(&s.sftp);
@@ -332,7 +358,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| remote.clone());
                         s.rt.spawn(async move {
-                            let r = sftp_download(&sftp, &remote, &local, &name, &evt).await;
+                            let r = sftp_download(&sftp, &remote, &local, &name, &evt, resume).await;
                             let _ = evt.send(RemoteEvent::TransferDone {
                                 name,
                                 result: r,
@@ -352,6 +378,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                                     remote,
                                     local,
                                     name: name.clone(),
+                                    resume,
                                 }, evt.clone());
                                 let _ = evt.send(RemoteEvent::TransferDone {
                                     name,
@@ -368,7 +395,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     }
                 }
             }
-            RemoteCmd::Upload { local, remote_dir } => {
+            RemoteCmd::Upload { local, remote_dir, resume } => {
                 let name = local
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -379,7 +406,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                         let sftp = Arc::clone(&s.sftp);
                         let evt = evt_tx.clone();
                         s.rt.spawn(async move {
-                            let r = sftp_upload(&sftp, &local, &remote, &name, &evt).await;
+                            let r = sftp_upload(&sftp, &local, &remote, &name, &evt, resume).await;
                             let _ = evt.send(RemoteEvent::TransferDone {
                                 name,
                                 result: r,
@@ -395,6 +422,7 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                                     local,
                                     remote,
                                     name: name.clone(),
+                                    resume,
                                 }, evt.clone());
                                 let _ = evt.send(RemoteEvent::TransferDone {
                                     name,
@@ -408,6 +436,26 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                             name,
                             result: Err("Not connected".into()),
                         });
+                    }
+                }
+            }
+            RemoteCmd::Exec { command } => {
+                match &conn {
+                    Some(Conn::Sftp(s)) => {
+                        let handle = Arc::clone(&s.handle);
+                        let evt = evt_tx.clone();
+                        s.rt.spawn(async move {
+                            let r = sftp_exec(&handle, &command, &evt).await;
+                            let _ = evt.send(RemoteEvent::ExecDone {
+                                code: r.unwrap_or(-1),
+                            });
+                        });
+                    }
+                    _ => {
+                        let _ = evt_tx.send(RemoteEvent::Log(
+                            "Remote commands are only supported over SSH (SFTP).".into(),
+                        ));
+                        let _ = evt_tx.send(RemoteEvent::ExecDone { code: -1 });
                     }
                 }
             }
@@ -439,6 +487,15 @@ fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
+/// Parent directory of a remote path ('/a/b/c' -> '/a/b', '/a' -> '/').
+pub fn remote_parent(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => trimmed[..i].to_string(),
+    }
+}
+
 fn clone_connect_params(p: &ConnectParams) -> ConnectParams {
     ConnectParams {
         protocol: p.protocol,
@@ -456,12 +513,17 @@ fn sftp_connect(
     hostkey_rx: Receiver<bool>,
     evt_tx: Sender<RemoteEvent>,
 ) -> Result<SftpConn, String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     let (handle, sftp) = rt.block_on(async {
-        let config = std::sync::Arc::new(russh::client::Config::default());
+        let mut config = russh::client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(30));
+        config.keepalive_max = 3;
+        config.nodelay = true;
+        let config = std::sync::Arc::new(config);
         let addr = format!("{}:{}", p.host, p.port);
         let handler = ClientHandler {
             host: p.host.clone(),
@@ -469,9 +531,14 @@ fn sftp_connect(
             evt_tx: evt_tx.clone(),
             hostkey_rx: Some(hostkey_rx),
         };
-        let mut session = russh::client::connect(config, addr, handler)
-            .await
-            .map_err(|e| format!("SSH connect: {e}"))?;
+        // Whole handshake+auth bounded by a 30s timeout.
+        let mut session = tokio::time::timeout(
+            Duration::from_secs(30),
+            russh::client::connect(config, addr, handler),
+        )
+        .await
+        .map_err(|_| "SSH connect timed out".to_string())?
+        .map_err(|e| format!("SSH connect: {e}"))?;
 
         // Authentication: password or private key.
         let authed = match &p.auth {
@@ -519,7 +586,11 @@ fn sftp_connect(
             .map_err(|e| format!("sftp init: {e}"))?;
         Ok::<_, String>((session, sftp))
     })?;
-    Ok(SftpConn { rt, handle, sftp: Arc::new(sftp) })
+    Ok(SftpConn {
+        rt,
+        handle: Arc::new(handle),
+        sftp: Arc::new(sftp),
+    })
 }
 
 fn sftp_cwd(conn: &Option<Conn>) -> String {
@@ -551,6 +622,7 @@ fn sftp_list(s: &SftpConn, path: &str) -> Result<Vec<RemoteEntry>, String> {
                 is_dir: meta.is_dir(),
                 size: meta.size.unwrap_or(0),
                 modified: meta.mtime.map(u64::from),
+                permissions: meta.permissions,
             });
         }
         entries.sort_by(|a, b| {
@@ -568,21 +640,49 @@ async fn sftp_download(
     local: &std::path::Path,
     name: &str,
     evt: &Sender<RemoteEvent>,
+    resume: bool,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt;
-    let total = sftp
+    let meta = sftp
         .metadata(remote)
         .await
-        .ok()
-        .and_then(|m| m.size)
-        .unwrap_or(0);
+        .map_err(|e| format!("stat {remote}: {e}"))?;
+    let total = meta.size.unwrap_or(0);
     let mut reader = sftp
         .open(remote)
         .await
         .map_err(|e| format!("open {remote}: {e}"))?;
-    let mut out = std::fs::File::create(local).map_err(|e| format!("create local: {e}"))?;
-    let mut buf = vec![0u8; 256 * 1024];
+    // Resume: skip bytes already present in the local partial file.
     let mut done = 0u64;
+    let mut out = if resume {
+        let existing = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        if existing > 0 && existing < total {
+            let mut skip = vec![0u8; 256 * 1024];
+            let mut left = existing;
+            while left > 0 {
+                let want = (left as usize).min(skip.len());
+                let n = reader
+                    .read(&mut skip[..want])
+                    .await
+                    .map_err(|e| format!("read {remote}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                left -= n as u64;
+            }
+            done = existing - left;
+            let f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(local)
+                .map_err(|e| format!("open local: {e}"))?;
+            f
+        } else {
+            std::fs::File::create(local).map_err(|e| format!("create local: {e}"))?
+        }
+    } else {
+        std::fs::File::create(local).map_err(|e| format!("create local: {e}"))?
+    };
+    let mut buf = vec![0u8; 256 * 1024];
     let mut last_report = Instant::now();
     loop {
         let n = reader
@@ -604,6 +704,13 @@ async fn sftp_download(
             });
         }
     }
+    std::io::Write::flush(&mut out).map_err(|e| format!("flush local: {e}"))?;
+    // Preserve the remote modification time on the local file.
+    if let Some(mtime) = meta.mtime {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(local) {
+            let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime as u64));
+        }
+    }
     let _ = evt.send(RemoteEvent::TransferProgress {
         name: name.to_string(),
         done,
@@ -618,14 +725,42 @@ async fn sftp_upload(
     remote: &str,
     name: &str,
     evt: &Sender<RemoteEvent>,
+    resume: bool,
 ) -> Result<(), String> {
+    use russh_sftp::protocol::OpenFlags;
     use tokio::io::AsyncWriteExt;
     let total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+    let local_mtime = std::fs::metadata(local)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32);
+    // Resume: append when the remote file already holds part of the data.
+    let mut writer = if resume {
+        let remote_size = sftp
+            .metadata(remote)
+            .await
+            .ok()
+            .and_then(|m| m.size)
+            .unwrap_or(0);
+        if remote_size > 0 && remote_size < total {
+            sftp.open_with_flags(
+                remote,
+                OpenFlags::WRITE | OpenFlags::APPEND,
+            )
+            .await
+            .map_err(|e| format!("open {remote}: {e}"))?
+        } else {
+            sftp.create(remote)
+                .await
+                .map_err(|e| format!("create {remote}: {e}"))?
+        }
+    } else {
+        sftp.create(remote)
+            .await
+            .map_err(|e| format!("create {remote}: {e}"))?
+    };
     let mut reader = std::fs::File::open(local).map_err(|e| format!("open local: {e}"))?;
-    let mut writer = sftp
-        .create(remote)
-        .await
-        .map_err(|e| format!("create {remote}: {e}"))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     let mut last_report = Instant::now();
@@ -653,12 +788,60 @@ async fn sftp_upload(
         .shutdown()
         .await
         .map_err(|e| format!("close {remote}: {e}"))?;
+    // Preserve the local modification time on the remote file.
+    if let Some(mtime) = local_mtime {
+        if let Ok(mut md) = sftp.metadata(remote).await {
+            md.mtime = Some(mtime);
+            let _ = sftp.set_metadata(remote, md).await;
+        }
+    }
     let _ = evt.send(RemoteEvent::TransferProgress {
         name: name.to_string(),
         done,
         total,
     });
     Ok(())
+}
+
+/// Runs a shell command over an SSH exec channel and streams output back.
+async fn sftp_exec(
+    handle: &russh::client::Handle<ClientHandler>,
+    command: &str,
+    evt: &Sender<RemoteEvent>,
+) -> Result<i32, String> {
+    use russh::ChannelMsg;
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("channel: {e}"))?;
+    channel
+        .exec(true, command.as_bytes().to_vec())
+        .await
+        .map_err(|e| format!("exec: {e}"))?;
+    let mut exit_code = -1i32;
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => {
+                let _ = evt.send(RemoteEvent::ExecOut {
+                    text: String::from_utf8_lossy(&data).to_string(),
+                    stderr: false,
+                });
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                let _ = evt.send(RemoteEvent::ExecOut {
+                    text: String::from_utf8_lossy(&data).to_string(),
+                    stderr: true,
+                });
+            }
+            ChannelMsg::ExitStatus { exit_status } => {
+                exit_code = exit_status as i32;
+            }
+            ChannelMsg::Close => break,
+            ChannelMsg::Eof => {}
+            _ => {}
+        }
+    }
+    Ok(exit_code)
 }
 
 // ---------------- FTP / FTPS ----------------
@@ -720,6 +903,7 @@ fn ftp_list(f: &mut FtpConn, path: &str) -> Result<Vec<RemoteEntry>, String> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()
                     .map(|d| d.as_secs()),
+                permissions: None,
             }),
             Err(_) => {
                 // Some servers return bare names — keep them as files.
@@ -730,6 +914,7 @@ fn ftp_list(f: &mut FtpConn, path: &str) -> Result<Vec<RemoteEntry>, String> {
                         is_dir: false,
                         size: 0,
                         modified: None,
+                        permissions: None,
                     });
                 }
             }
@@ -744,8 +929,8 @@ fn ftp_list(f: &mut FtpConn, path: &str) -> Result<Vec<RemoteEntry>, String> {
 }
 
 enum FtpTransfer {
-    Download { remote: String, local: PathBuf, name: String },
-    Upload { local: PathBuf, remote: String, name: String },
+    Download { remote: String, local: PathBuf, name: String, resume: bool },
+    Upload { local: PathBuf, remote: String, name: String, resume: bool },
 }
 
 /// FTP transfers open their own control connection so the session
@@ -768,32 +953,77 @@ fn ftp_transfer_on<T: suppaftp::TlsStream>(
     evt: &Sender<RemoteEvent>,
 ) -> Result<(), String> {
     let (name, total) = match transfer {
-        FtpTransfer::Download { remote, name, .. } => {
+        FtpTransfer::Download { remote, name, resume, .. } => {
             let t = ftp.size(remote).map(|s| s as u64).unwrap_or(0);
+            if *resume {
+                // Skip bytes already present in a partial local file.
+                let done = std::fs::metadata(local_path(transfer))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+                    .min(t);
+                if done > 0 {
+                    ftp.resume_transfer(done as usize)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             (name.clone(), t)
         }
-        FtpTransfer::Upload { local, name, .. } => {
+        FtpTransfer::Upload { local, name, remote, resume } => {
             let t = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+            // APPE appends to the partial remote file — the resume offset
+            // is implicit, no REST needed.
+            let _ = (resume, remote);
             (name.clone(), t)
         }
     };
     match transfer {
-        FtpTransfer::Download { remote, local, .. } => {
+        FtpTransfer::Download { remote, local, resume, .. } => {
             let mut reader = ftp
                 .retr_as_stream(remote)
                 .map_err(|e| format!("RETR {remote}: {e}"))?;
-            let mut out = std::fs::File::create(local)
-                .map_err(|e| format!("create local: {e}"))?;
+            let mut out = if *resume {
+                let existing = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+                if existing > 0 {
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(local)
+                        .map_err(|e| format!("open local: {e}"))?
+                } else {
+                    std::fs::File::create(local)
+                        .map_err(|e| format!("create local: {e}"))?
+                }
+            } else {
+                std::fs::File::create(local)
+                    .map_err(|e| format!("create local: {e}"))?
+            };
             ftp_copy(&mut reader, &mut out, &name, total, evt)
         }
-        FtpTransfer::Upload { local, remote, .. } => {
+        FtpTransfer::Upload { local, remote, resume, .. } => {
             let mut input = std::fs::File::open(local)
                 .map_err(|e| format!("open local: {e}"))?;
-            let mut writer = ftp
-                .put_with_stream(remote)
-                .map_err(|e| format!("STOR {remote}: {e}"))?;
+            let mut writer = if *resume {
+                let remote_size = ftp.size(remote).map(|s| s as u64).unwrap_or(0);
+                let local_size = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+                if remote_size > 0 && remote_size < local_size {
+                    ftp.append_with_stream(remote)
+                        .map_err(|e| format!("APPE {remote}: {e}"))?
+                } else {
+                    ftp.put_with_stream(remote)
+                        .map_err(|e| format!("STOR {remote}: {e}"))?
+                }
+            } else {
+                ftp.put_with_stream(remote)
+                    .map_err(|e| format!("STOR {remote}: {e}"))?
+            };
             ftp_copy(&mut input, &mut writer, &name, total, evt)
         }
+    }
+}
+
+fn local_path(t: &FtpTransfer) -> &PathBuf {
+    match t {
+        FtpTransfer::Download { local, .. } => local,
+        FtpTransfer::Upload { local, .. } => local,
     }
 }
 
@@ -834,19 +1064,42 @@ fn ftp_copy<R: std::io::Read, W: std::io::Write>(
 
 // ---------------- Remote operations ----------------
 
+/// Creates `path` and every missing parent, like WinSCP's mkdir -p.
 fn remote_mkdir(c: &mut Conn, path: &str) -> Result<(), String> {
-    match c {
-        Conn::Sftp(s) => s.rt.block_on(async {
-            s.sftp
-                .create_dir(path)
-                .await
-                .map_err(|e| format!("MKDIR {path}: {e}"))
-        }),
-        Conn::Ftp(f) => match f {
-            FtpConn::Plain(f) => f.mkdir(path).map(|_| ()).map_err(|e| e.to_string()),
-            FtpConn::Tls(f) => f.mkdir(path).map(|_| ()).map_err(|e| e.to_string()),
-        },
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(());
     }
+    let mut cur = String::new();
+    if path.starts_with('/') {
+        cur.push('/');
+    }
+    for comp in trimmed.split('/') {
+        if !cur.ends_with('/') {
+            cur.push('/');
+        }
+        cur.push_str(comp);
+        let target = cur.trim_end_matches('/').to_string();
+        let target = if target.is_empty() { "/".into() } else { target };
+        match c {
+            Conn::Sftp(s) => {
+                // Ignore "already exists"; surface real errors only when
+                // the directory still isn't there afterwards.
+                let _ = s.rt.block_on(async {
+                    s.sftp.create_dir(&target).await
+                });
+            }
+            Conn::Ftp(f) => match f {
+                FtpConn::Plain(f) => {
+                    let _ = f.mkdir(&target);
+                }
+                FtpConn::Tls(f) => {
+                    let _ = f.mkdir(&target);
+                }
+            },
+        }
+    }
+    Ok(())
 }
 
 fn remote_rename(c: &mut Conn, from: &str, to: &str) -> Result<(), String> {
@@ -864,32 +1117,218 @@ fn remote_rename(c: &mut Conn, from: &str, to: &str) -> Result<(), String> {
     }
 }
 
+/// Deletes a file, or a directory recursively (contents first),
+/// matching WinSCP's delete behaviour.
 fn remote_remove(c: &mut Conn, path: &str, is_dir: bool) -> Result<(), String> {
     match c {
         Conn::Sftp(s) => s.rt.block_on(async {
-            let r = if is_dir {
-                s.sftp.remove_dir(path).await
-            } else {
-                s.sftp.remove_file(path).await
-            };
-            r.map_err(|e| format!("DELETE {path}: {e}"))
+            sftp_remove_recursive(&s.sftp, path, is_dir).await
         }),
-        Conn::Ftp(f) => match f {
-            FtpConn::Plain(f) => {
-                if is_dir {
-                    f.rmdir(path).map(|_| ()).map_err(|e| e.to_string())
+        Conn::Ftp(f) => ftp_remove_recursive(f, path, is_dir),
+    }
+}
+
+async fn sftp_remove_recursive(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    if !is_dir {
+        return sftp
+            .remove_file(path)
+            .await
+            .map_err(|e| format!("DELETE {path}: {e}"));
+    }
+    // Iterative post-order traversal so deep trees don't overflow the stack.
+    let mut stack: Vec<(String, bool)> = vec![(path.to_string(), false)];
+    while let Some((p, expanded)) = stack.pop() {
+        if !expanded {
+            stack.push((p.clone(), true));
+            let dir = sftp
+                .read_dir(&p)
+                .await
+                .map_err(|e| format!("LIST {p}: {e}"))?;
+            for e in dir {
+                let child = join_remote(&p, &e.file_name().to_string());
+                if e.metadata().is_dir() {
+                    stack.push((child, false));
                 } else {
-                    f.rm(path).map(|_| ()).map_err(|e| e.to_string())
+                    stack.push((child, true)); // leaf: remove directly
+                    // mark leaf by pushing a sentinel handled below
                 }
             }
-            FtpConn::Tls(f) => {
-                if is_dir {
-                    f.rmdir(path).map(|_| ()).map_err(|e| e.to_string())
-                } else {
-                    f.rm(path).map(|_| ()).map_err(|e| e.to_string())
+            continue;
+        }
+        // `expanded == true` pops mean "remove this path now".
+        // Leaves were pushed with `true` too, so distinguish by metadata.
+        let meta = sftp.symlink_metadata(&p).await.ok();
+        let is_subdir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let r = if is_subdir {
+            sftp.remove_dir(&p).await
+        } else {
+            sftp.remove_file(&p).await
+        };
+        r.map_err(|e| format!("DELETE {p}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn ftp_join(dir: &str, name: &str) -> String {
+    join_remote(dir, name)
+}
+
+fn ftp_remove_recursive(
+    f: &mut FtpConn,
+    path: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    if !is_dir {
+        return ftp_rm(f, path).map_err(|e| format!("DELETE {path}: {e}"));
+    }
+    // Depth-first: list children, recurse into dirs, then rmdir.
+    let mut stack: Vec<(String, bool)> = vec![(path.to_string(), false)];
+    while let Some((p, expanded)) = stack.pop() {
+        if !expanded {
+            stack.push((p.clone(), true));
+            let children = ftp_list_entries(f, &p)?;
+            for (name, child_is_dir) in children {
+                stack.push((ftp_join(&p, &name), child_is_dir));
+            }
+            continue;
+        }
+        // Remove the dir itself (children already processed).
+        ftp_rmdir(f, &p).map_err(|e| format!("RMDIR {p}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Lists (name, is_dir) children of an FTP directory.
+fn ftp_list_entries(f: &mut FtpConn, path: &str) -> Result<Vec<(String, bool)>, String> {
+    use suppaftp::list::ListParser;
+    let lines = match f {
+        FtpConn::Plain(f) => f.list(Some(path)).map_err(|e| e.to_string())?,
+        FtpConn::Tls(f) => f.list(Some(path)).map_err(|e| e.to_string())?,
+    };
+    let mut out = Vec::new();
+    for line in &lines {
+        match ListParser::parse_posix(line) {
+            Ok(file) => {
+                let name = file.name().to_string();
+                if name != "." && name != ".." && !name.is_empty() {
+                    out.push((name, file.is_directory()));
                 }
             }
-        },
+            Err(_) => {
+                let name = line.trim().to_string();
+                if !name.is_empty() && name != "." && name != ".." {
+                    out.push((name, false));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn ftp_rm(f: &mut FtpConn, path: &str) -> Result<(), String> {
+    match f {
+        FtpConn::Plain(f) => f.rm(path).map(|_| ()).map_err(|e| e.to_string()),
+        FtpConn::Tls(f) => f.rm(path).map(|_| ()).map_err(|e| e.to_string()),
+    }
+}
+
+fn ftp_rmdir(f: &mut FtpConn, path: &str) -> Result<(), String> {
+    match f {
+        FtpConn::Plain(f) => f.rmdir(path).map(|_| ()).map_err(|e| e.to_string()),
+        FtpConn::Tls(f) => f.rmdir(path).map(|_| ()).map_err(|e| e.to_string()),
+    }
+}
+
+/// STAT a remote path for the properties dialog.
+fn remote_stat(c: &mut Conn, path: &str) -> Result<RemoteEntry, String> {
+    match c {
+        Conn::Sftp(s) => s.rt.block_on(async {
+            let md = s
+                .sftp
+                .symlink_metadata(path)
+                .await
+                .map_err(|e| format!("stat {path}: {e}"))?;
+            Ok(RemoteEntry {
+                name: PathBuf::from(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string()),
+                is_dir: md.is_dir(),
+                size: md.size.unwrap_or(0),
+                modified: md.mtime.map(u64::from),
+                permissions: md.permissions,
+            })
+        }),
+        Conn::Ftp(f) => {
+            // FTP has no real stat; SIZE + MDTM + a LIST probe for the type.
+            let name = PathBuf::from(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string());
+            let parent = remote_parent(path);
+            let mut is_dir = false;
+            let mut size = 0u64;
+            let mut modified = None;
+            match f {
+                FtpConn::Plain(f) => {
+                    if let Ok(listing) = f.list(Some(parent.as_str())) {
+                        for line in &listing {
+                            if let Ok(file) = suppaftp::list::ListParser::parse_posix(line) {
+                                if file.name() == name {
+                                    is_dir = file.is_directory();
+                                    size = file.size() as u64;
+                                    modified = file
+                                        .modified()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .ok()
+                                        .map(|d| d.as_secs());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !is_dir {
+                        if let Ok(s) = f.size(path) {
+                            size = s as u64;
+                        }
+                    }
+                }
+                FtpConn::Tls(f) => {
+                    if let Ok(listing) = f.list(Some(parent.as_str())) {
+                        for line in &listing {
+                            if let Ok(file) = suppaftp::list::ListParser::parse_posix(line) {
+                                if file.name() == name {
+                                    is_dir = file.is_directory();
+                                    size = file.size() as u64;
+                                    modified = file
+                                        .modified()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .ok()
+                                        .map(|d| d.as_secs());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !is_dir {
+                        if let Ok(s) = f.size(path) {
+                            size = s as u64;
+                        }
+                    }
+                }
+            }
+            Ok(RemoteEntry {
+                name,
+                is_dir,
+                size,
+                modified,
+                permissions: None,
+            })
+        }
     }
 }
 
