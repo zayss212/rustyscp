@@ -295,6 +295,24 @@ struct RustyScpApp {
     sync_local_entries: Vec<backend::RemoteEntry>,
     sync_remote_entries: Option<Vec<backend::RemoteEntry>>,
     sync_diffs: Vec<SyncDiff>,
+    // Internal editor (WinSCP-style)
+    editor: Option<EditorState>,
+    /// Remote path whose content is being fetched for the editor.
+    editor_pending: Option<String>,
+}
+
+/// Internal editor state. `remote` is Some((remote_path)) when the file
+/// lives on the server — saving uploads it back via a temp local copy.
+struct EditorState {
+    title: String,
+    /// Local file path when editing a local file.
+    local_path: Option<PathBuf>,
+    /// Remote path + owning session index when editing a remote file.
+    remote: Option<(usize, String)>,
+    /// Temp file used as the working copy for remote files.
+    temp_path: Option<PathBuf>,
+    content: String,
+    dirty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -501,6 +519,8 @@ impl RustyScpApp {
             sync_local_entries: Vec::new(),
             sync_remote_entries: None,
             sync_diffs: Vec::new(),
+            editor: None,
+            editor_pending: None,
         }
     }
 
@@ -621,6 +641,30 @@ impl RustyScpApp {
                             }
                             self.find_results.sort();
                             self.find_results.dedup();
+                        }
+                    }
+                    RemoteEvent::FileContent { remote, result } => {
+                        if self.editor_pending.as_deref() == Some(remote.as_str()) {
+                            self.editor_pending = None;
+                            match result {
+                                Ok(bytes) => {
+                                    let content = String::from_utf8_lossy(&bytes).to_string();
+                                    let name = remote
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&remote)
+                                        .to_string();
+                                    self.editor = Some(EditorState {
+                                        title: name,
+                                        local_path: None,
+                                        remote: Some((self.active, remote.clone())),
+                                        temp_path: None,
+                                        content,
+                                        dirty: false,
+                                    });
+                                }
+                                Err(err) => self.log(format!("Read {remote}: {err}")),
+                            }
                         }
                     }
                     RemoteEvent::Closed => {
@@ -993,6 +1037,10 @@ impl RustyScpApp {
                                 format!("{} — {}", item.name, format_size(item.size));
                         }
                     }
+                    if resp.double_clicked() && !item.is_dir {
+                        let p = self.sessions[active].local_path.join(&item.name);
+                        self.open_local_editor(p);
+                    }
                     ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
                     ui.label(item.modified.clone().unwrap_or_default());
                     ui.end_row();
@@ -1171,13 +1219,7 @@ impl RustyScpApp {
                         }
                     }
                     if resp.double_clicked() && !item.is_dir {
-                        let local = local_path_for_drop.join(&item.name);
-                        self.log(self.tf("log.download", &[("remote", &full_remote), ("local", &local.display().to_string())]));
-                        self.sessions[active].remote_send(RemoteCmd::Download {
-                            remote: full_remote.clone(),
-                            local,
-                            resume: false,
-                        });
+                        self.open_remote_editor(active, full_remote.clone());
                     }
                     ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
                     ui.label(item.modified.clone().unwrap_or_default());
@@ -1656,6 +1698,7 @@ impl RustyScpApp {
         self.confirm_delete_ui(ctx);
         self.find_dialog_ui(ctx);
         self.sync_dialog_ui(ctx);
+        self.editor_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -2030,6 +2073,16 @@ impl RustyScpApp {
             self.request_properties(active);
         } else if key(egui::Key::F3) {
             self.find_open = true;
+        } else if key(egui::Key::F4) {
+            // Edit the selected file (remote preferred, like WinSCP).
+            if !self.remote_selected.is_empty() && self.sessions[active].remote_connected() {
+                let name = self.remote_selected[0].clone();
+                let full = join_remote(&self.sessions[active].remote_path, &name);
+                self.open_remote_editor(active, full);
+            } else if let Some(name) = self.local_selected.first() {
+                let p = self.sessions[active].local_path.join(name);
+                self.open_local_editor(p);
+            }
         } else if key(egui::Key::F2) {
             // Rename the single selected remote file.
             if self.sessions[active].remote_connected()
@@ -2667,6 +2720,137 @@ impl RustyScpApp {
         }
         if sync_now {
             self.execute_sync();
+        }
+    }
+
+    // ----- Internal editor -----
+    fn looks_binary(bytes: &[u8]) -> bool {
+        bytes.iter().take(8192).any(|&b| b == 0)
+    }
+
+    fn open_local_editor(&mut self, path: PathBuf) {
+        let meta = std::fs::metadata(&path).ok();
+        if meta.as_ref().map(|m| m.len() > 8 * 1024 * 1024).unwrap_or(false) {
+            self.log(self.tf("editor.too_large", &[("path", &path.display().to_string())]));
+            return;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if Self::looks_binary(&bytes) {
+                    self.log(self.tf("editor.binary", &[("path", &path.display().to_string())]));
+                    return;
+                }
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.editor = Some(EditorState {
+                    title: name,
+                    local_path: Some(path),
+                    remote: None,
+                    temp_path: None,
+                    content: String::from_utf8_lossy(&bytes).to_string(),
+                    dirty: false,
+                });
+            }
+            Err(err) => self.log(format!("Read {}: {err}", path.display())),
+        }
+    }
+
+    fn open_remote_editor(&mut self, active: usize, remote: String) {
+        if !self.sessions[active].remote_connected() {
+            return;
+        }
+        self.editor_pending = Some(remote.clone());
+        self.sessions[active].remote_send(RemoteCmd::ReadFile { remote });
+    }
+
+    fn editor_save(&mut self) {
+        let Some(ed) = self.editor.as_mut() else { return };
+        if let Some(local) = &ed.local_path {
+            let path = local.clone();
+            match std::fs::write(&path, ed.content.as_bytes()) {
+                Ok(()) => {
+                    ed.dirty = false;
+                    self.log(self.tf("editor.saved", &[("path", &path.display().to_string())]));
+                }
+                Err(err) => self.log(format!("Save {}: {err}", path.display())),
+            }
+            return;
+        }
+        if let Some((sess_idx, remote)) = &ed.remote {
+            let sess_idx = *sess_idx;
+            let remote = remote.clone();
+            // Write to a temp working copy, then upload it back.
+            let tmp_dir = std::env::temp_dir().join("rustyscp_edit");
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let tmp = tmp_dir.join(format!(
+                "{}_{}",
+                remote.rsplit('/').next().unwrap_or("file"),
+                std::process::id()
+            ));
+            if let Err(err) = std::fs::write(&tmp, ed.content.as_bytes()) {
+                self.log(format!("Save temp: {err}"));
+                return;
+            }
+            ed.temp_path = Some(tmp.clone());
+            ed.dirty = false;
+            self.sessions[sess_idx].remote_send(RemoteCmd::UploadTo {
+                local: tmp,
+                remote,
+                resume: false,
+            });
+            self.log(self.t("editor.uploading"));
+        }
+    }
+
+    fn editor_ui(&mut self, ctx: &egui::Context) {
+        if self.editor.is_none() {
+            return;
+        }
+        let save_label = self.t("editor.save");
+        let close_label = self.t("common.close");
+        let ed = self.editor.as_mut().unwrap();
+        let mut open = true;
+        let mut save = false;
+        let mut close = false;
+        let title = if ed.dirty {
+            format!("*{}", ed.title)
+        } else {
+            ed.title.clone()
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([640.0, 480.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut ed.content)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(20),
+                );
+                if resp.changed() {
+                    ed.dirty = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::S) && i.modifiers.command) {
+                    save = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(save_label).clicked() {
+                        save = true;
+                    }
+                    if ui.button(close_label).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if save {
+            self.editor_save();
+        }
+        if close || !open {
+            self.editor = None;
         }
     }
 

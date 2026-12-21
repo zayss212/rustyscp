@@ -87,6 +87,8 @@ pub enum RemoteCmd {
     Stat(String),
     /// Recursive name search under `path` (find dialog / synchronize).
     Find { path: String, mask: String, tag: u32 },
+    /// Read a whole remote file into memory (internal editor).
+    ReadFile { remote: String },
     Download {
         remote: String,
         local: PathBuf,
@@ -132,6 +134,8 @@ pub enum RemoteEvent {
     Stat { path: String, result: Result<RemoteEntry, String> },
     /// Recursive find finished; `name` fields are root-relative paths.
     FindDone { tag: u32, entries: Vec<RemoteEntry> },
+    /// Whole-file read reply for the internal editor.
+    FileContent { remote: String, result: Result<Vec<u8>, String> },
     /// Chunk of remote command output (stdout when `stderr` is false).
     ExecOut { text: String, stderr: bool },
     /// Remote command finished with its exit code (negative on signal/none).
@@ -513,6 +517,19 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                         });
                     }
                 }
+            }
+            RemoteCmd::ReadFile { remote } => {
+                let result = match conn.as_mut() {
+                    Some(Conn::Sftp(s)) => s.rt.block_on(async {
+                        s.sftp
+                            .read(&remote)
+                            .await
+                            .map_err(|e| format!("read {remote}: {e}"))
+                    }),
+                    Some(Conn::Ftp(f)) => ftp_read_file(f, &remote),
+                    None => Err("Not connected".into()),
+                };
+                let _ = evt_tx.send(RemoteEvent::FileContent { remote, result });
             }
             RemoteCmd::Exec { command } => {
                 match &conn {
@@ -1395,6 +1412,24 @@ fn ftp_find(f: &mut FtpConn, root: &str, mask: &str) -> Result<Vec<RemoteEntry>,
         }
     }
     Ok(out)
+}
+
+fn ftp_read_file(f: &mut FtpConn, remote: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    match f {
+        FtpConn::Plain(f) => {
+            let mut r = f.retr_as_stream(remote).map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            Ok(buf)
+        }
+        FtpConn::Tls(f) => {
+            let mut r = f.retr_as_stream(remote).map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            Ok(buf)
+        }
+    }
 }
 
 fn ftp_rm(f: &mut FtpConn, path: &str) -> Result<(), String> {
