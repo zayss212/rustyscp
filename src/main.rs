@@ -40,6 +40,8 @@ struct FileItem {
     is_dir: bool,
     size: u64,
     modified: Option<String>,
+    /// Unix permission bits (remote items only).
+    permissions: Option<u32>,
 }
 
 struct Session {
@@ -101,6 +103,16 @@ impl Session {
         }
     }
 
+    /// Drops the current connection and reconnects with the stored
+    /// parameters (WinSCP "Reconnect" command).
+    fn reconnect(&mut self) {
+        let Some(p) = self.conn_params.clone() else {
+            return;
+        };
+        self.disconnect_remote();
+        self.connect_remote(p);
+    }
+
     fn disconnect_remote(&mut self) {
         if let Some(r) = &self.remote {
             let _ = r.cmd_tx.send(RemoteCmd::Disconnect);
@@ -150,7 +162,20 @@ fn remote_entry_to_item(e: &RemoteEntry) -> FileItem {
         is_dir: e.is_dir,
         size: e.size,
         modified: e.modified.map(fmt_date),
+        permissions: e.permissions,
     }
+}
+
+/// Renders Unix permission bits as `rwxr-xr-x` (WinSCP attributes).
+fn fmt_permissions(mode: u32) -> String {
+    let mut s = String::with_capacity(9);
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 0o7;
+        s.push(if bits & 0o4 != 0 { 'r' } else { '-' });
+        s.push(if bits & 0o2 != 0 { 'w' } else { '-' });
+        s.push(if bits & 0o1 != 0 { 'x' } else { '-' });
+    }
+    s
 }
 
 fn read_local_dir(path: &Path) -> Vec<FileItem> {
@@ -166,7 +191,7 @@ fn read_local_dir(path: &Path) -> Vec<FileItem> {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| format!("{}", fmt_date(d.as_secs())))
                 .unwrap_or_default();
-            items.push(FileItem { name, is_dir, size, modified: Some(modified) });
+            items.push(FileItem { name, is_dir, size, modified: Some(modified), permissions: None });
         }
     }
     items.sort_by(|a, b| {
@@ -1159,6 +1184,17 @@ impl RustyScpApp {
                         self.open_session_dialog = true;
                         ui.close();
                     }
+                    if ui
+                        .add_enabled(
+                            self.sessions[self.active].conn_params.is_some(),
+                            egui::Button::new(self.t("session_menu.reconnect")),
+                        )
+                        .clicked()
+                    {
+                        let active = self.active;
+                        self.sessions[active].reconnect();
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button(&self.t("session_menu.site_manager")).clicked() {
                         self.site_manager_open = true;
@@ -1630,13 +1666,17 @@ impl RustyScpApp {
         let local_path_for_drop = self.sessions[active].local_path.clone();
         let remote_path_for_drop = remote_path.clone();
         let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
-            egui::Grid::new("remote_grid").num_columns(3).striped(true).show(ui, |ui| {
+            egui::Grid::new("remote_grid").num_columns(4).striped(true).show(ui, |ui| {
                 ui.strong(self.t("pane.col_name"));
                 ui.strong(self.t("pane.col_size"));
                 ui.strong(self.t("pane.col_modified"));
+                ui.strong(self.t("pane.col_attr"));
                 ui.end_row();
                 for i in 0..self.sessions[active].remote_items.len() {
                     let item = self.sessions[active].remote_items[i].clone();
+                    if !self.pref_show_hidden && item.name.starts_with('.') {
+                        continue;
+                    }
                     let selected = self.remote_selected.iter().any(|n| *n == item.name);
                     let label = if item.is_dir {
                         format!("📁 {}", item.name)
@@ -1672,6 +1712,9 @@ impl RustyScpApp {
                     }
                     ui.label(if item.is_dir { "".into() } else { format_size(item.size) });
                     ui.label(item.modified.clone().unwrap_or_default());
+                    ui.monospace(
+                        item.permissions.map(fmt_permissions).unwrap_or_default(),
+                    );
                     ui.end_row();
                 }
             });
