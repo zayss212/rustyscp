@@ -1,10 +1,12 @@
 mod backend;
+mod i18n;
 
 use backend::{
     AuthMethod, ConnectParams, HostKeyQuery, Protocol, RemoteCmd, RemoteEntry, RemoteEvent,
     RemoteHandle,
 };
 use eframe::egui;
+use i18n::{Lang, tr, trf};
 use std::path::{Path, PathBuf};
 
 // ============================================================
@@ -237,6 +239,7 @@ fn drive_letters() -> Vec<(String, PathBuf)> {
 // ---------------- Application ----------------
 
 struct RustyScpApp {
+    lang: Lang,
     sessions: Vec<Session>,
     active: usize,
     show_console: bool,
@@ -289,14 +292,14 @@ struct OpDialog {
 
 impl RustyScpApp {
     fn new() -> Self {
-        let s = Session::new("Session locale");
+        let lang = i18n::load_lang();
+        let s = Session::new(&tr(lang, "general.session_local"));
         Self {
+            lang,
             sessions: vec![s],
             active: 0,
             show_console: false,
-            console_lines: vec![
-                "RustySCP console — tapez une commande ou utilisez le menu Commandes.".into(),
-            ],
+            console_lines: vec![tr(lang, "general.console_banner")],
             console_input: String::new(),
             local_selected: Vec::new(),
             remote_selected: Vec::new(),
@@ -314,7 +317,7 @@ impl RustyScpApp {
             auth_kind: AuthKind::Password,
             key_path_input: String::new(),
             key_pass_input: String::new(),
-            status_message: "Prêt".into(),
+            status_message: tr(lang, "general.status_ready"),
         }
     }
 
@@ -334,14 +337,14 @@ impl RustyScpApp {
                             s.remote_items.clear();
                             s.pending_hostkey = None;
                         }
-                        self.log(format!("Connected via {proto} to {name}"));
+                        self.log(self.tf("log.connected", &[("proto", &proto), ("name", &name)]));
                         let p = self.sessions[i].remote_path.clone();
                         self.sessions[i].remote_list_dir(&p);
                     }
                     RemoteEvent::ConnectFailed(err) => {
                         self.sessions[i].remote_loading = false;
                         self.sessions[i].disconnect_remote();
-                        self.log(format!("Connection failed: {err}"));
+                        self.log(self.tf("log.conn_failed", &[("err", &err)]));
                     }
                     RemoteEvent::ListDir { path, result } => {
                         self.sessions[i].remote_loading = false;
@@ -353,7 +356,7 @@ impl RustyScpApp {
                                     self.sessions[i].remote_path = path;
                                 }
                             }
-                            Err(err) => self.log(format!("LIST failed: {err}")),
+                            Err(err) => self.log(self.tf("log.list_failed", &[("err", &err)])),
                         }
                     }
                     RemoteEvent::HostKeyQuery(q) => {
@@ -362,14 +365,14 @@ impl RustyScpApp {
                     RemoteEvent::OpDone { description, result } => {
                         match result {
                             Ok(()) => {
-                                self.log(format!("{description}: OK"));
+                                self.log(self.tf("log.op_ok", &[("description", &description)]));
                                 // Refresh the listing after a successful op.
                                 let p = self.sessions[i].remote_path.clone();
                                 if !p.is_empty() {
                                     self.sessions[i].remote_list_dir(&p);
                                 }
                             }
-                            Err(err) => self.log(format!("{description}: {err}")),
+                            Err(err) => self.log(self.tf("log.op_err", &[("description", &description), ("err", &err)])),
                         }
                     }
                     RemoteEvent::TransferProgress { name, done, total } => {
@@ -385,8 +388,8 @@ impl RustyScpApp {
                     RemoteEvent::TransferDone { name, result } => {
                         self.active_transfers.retain(|t| t.name != name);
                         match result {
-                            Ok(()) => self.log(format!("Transfer complete: {name}")),
-                            Err(err) => self.log(format!("Transfer failed ({name}): {err}")),
+                            Ok(()) => self.log(self.tf("log.transfer_done", &[("name", &name)])),
+                            Err(err) => self.log(self.tf("log.transfer_failed", &[("name", &name), ("err", &err)])),
                         }
                     }
                     RemoteEvent::Log(msg) => self.log(msg),
@@ -439,12 +442,12 @@ impl RustyScpApp {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Fichier", |ui| {
-                    if ui.button("Nouvelle session…").clicked() {
+                ui.menu_button(&self.t("menu.file"), |ui| {
+                    if ui.button(&self.t("file_menu.new_session")).clicked() {
                         self.open_session_dialog = true;
                         ui.close();
                     }
-                    if ui.button("Dupliquer l'onglet").clicked() {
+                    if ui.button(&self.t("file_menu.duplicate_tab")).clicked() {
                         let src = &self.sessions[self.active];
                         let mut clone = Session::new(&format!("{} (copie)", src.name));
                         clone.local_path = src.local_path.clone();
@@ -453,7 +456,7 @@ impl RustyScpApp {
                         self.active = self.sessions.len() - 1;
                         ui.close();
                     }
-                    if ui.button("Fermer l'onglet").clicked() {
+                    if ui.button(&self.t("file_menu.close_tab")).clicked() {
                         if self.sessions.len() > 1 {
                             self.sessions[self.active].disconnect_remote();
                             self.sessions.remove(self.active);
@@ -462,41 +465,55 @@ impl RustyScpApp {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Quitter").clicked() {
+                    if ui.button(&self.t("file_menu.quit")).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                ui.menu_button("Commandes", |ui| {
-                    if ui.button("Actualiser\tF5").clicked() {
+                ui.menu_button(&self.t("menu.commands"), |ui| {
+                    if ui.button(&self.t("commands_menu.refresh")).clicked() {
                         self.sessions[self.active].refresh_local();
-                        self.log("Actualisation du panneau local.");
+                        self.log(self.t("log.refresh_local"));
                         ui.close();
                     }
-                    if ui.button("Renommer…").clicked() {
-                        self.log("Renommage : non implémenté (bientôt).");
+                    if ui.button(&self.t("commands_menu.rename")).clicked() {
+                        self.log(self.t("log.rename_stub"));
                         ui.close();
                     }
                     ui.separator();
-                    let checked = ui.checkbox(&mut self.show_console, "Console").clicked();
+                    let console_label = self.t("commands_menu.console");
+                    let checked = ui.checkbox(&mut self.show_console, console_label).clicked();
                     if checked {
                         ui.close();
                     }
                 });
-                ui.menu_button("Session", |ui| {
-                    if ui.button("Réouvrir session…").clicked() {
+                ui.menu_button(&self.t("menu.session"), |ui| {
+                    if ui.button(&self.t("session_menu.reopen")).clicked() {
                         self.open_session_dialog = true;
                         ui.close();
                     }
                 });
-                ui.menu_button("Options", |ui| {
-                    if ui.button("Préférences…").clicked() {
-                        self.log("Préférences : non implémenté (bientôt).");
+                ui.menu_button(&self.t("menu.options"), |ui| {
+                    ui.menu_button(&self.t("menu.language"), |ui| {
+                        for l in Lang::all() {
+                            if ui
+                                .selectable_label(self.lang == l, l.label())
+                                .clicked()
+                            {
+                                self.lang = l;
+                                i18n::save_lang(l);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button(&self.t("options_menu.preferences")).clicked() {
+                        self.log(self.t("log.prefs_stub"));
                         ui.close();
                     }
                 });
-                ui.menu_button("Aide", |ui| {
-                    if ui.button("À propos de RustySCP").clicked() {
-                        self.log("RustySCP 0.1.0 — réimplémentation Rust de WinSCP.");
+                ui.menu_button(&self.t("menu.help"), |ui| {
+                    if ui.button(&self.t("help_menu.about")).clicked() {
+                        self.log(self.t("log.about"));
                         ui.close();
                     }
                 });
@@ -509,27 +526,27 @@ impl RustyScpApp {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
-                if ui.button("📂 Nouvelle session").clicked() {
+                if ui.button(&self.t("toolbar.new_session")).clicked() {
                     self.open_session_dialog = true;
                 }
-                if ui.button("💾 Enregistrer session").clicked() {
-                    self.log("Session enregistrée (stub).");
+                if ui.button(&self.t("toolbar.save_session")).clicked() {
+                    self.log(self.t("log.session_saved"));
                 }
-                if ui.button("▶ Ouvrir").clicked() {
-                    self.log("Ouverture (stub).");
+                if ui.button(&self.t("toolbar.open")).clicked() {
+                    self.log(self.t("log.open_stub"));
                 }
                 ui.separator();
-                if ui.button("↺ Actualiser").clicked() {
+                if ui.button(&self.t("toolbar.refresh")).clicked() {
                     self.sessions[self.active].refresh_local();
                 }
-                if ui.button("⬆ Dossier parent").clicked() {
+                if ui.button(&self.t("toolbar.parent_dir")).clicked() {
                     let s = &mut self.sessions[self.active];
                     if s.local_path.pop() {
                         s.refresh_local();
                     }
                 }
-                if ui.button("🔍 Rechercher").clicked() {
-                    self.log("Recherche : non implémenté (bientôt).");
+                if ui.button(&self.t("toolbar.search")).clicked() {
+                    self.log(self.t("log.search_stub"));
                 }
             });
         });
@@ -557,7 +574,7 @@ impl RustyScpApp {
                 }
                 if ui.button("+").clicked() {
                     let n = self.sessions.len() + 1;
-                    self.sessions.push(Session::new(&format!("Session {}", n)));
+                    self.sessions.push(Session::new(&self.tf("general.session_numbered", &[("n", &n.to_string())])));
                     self.active = self.sessions.len() - 1;
                 }
             });
@@ -575,7 +592,7 @@ impl RustyScpApp {
             // Left pane: local
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Local").strong());
+                    ui.label(egui::RichText::new(self.t("pane.local")).strong());
                     ui.add_space(8.0);
                     if ui.button("⬆").clicked() {
                         let s = &mut self.sessions[active];
@@ -584,10 +601,11 @@ impl RustyScpApp {
                         }
                     }
                     self.path_edit = local_path.to_string_lossy().to_string();
+                    let hint = self.t("pathbar.hint_local");
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.path_edit)
                             .desired_width(320.0)
-                            .hint_text("Chemin local…"),
+                            .hint_text(hint),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let new_path = PathBuf::from(self.path_edit.trim());
@@ -596,7 +614,7 @@ impl RustyScpApp {
                             s.local_path = new_path;
                             s.refresh_local();
                         } else {
-                            self.log(format!("Chemin invalide : {}", self.path_edit));
+                            self.log(self.tf("log.invalid_path", &[("path", self.path_edit.trim())]));
                         }
                     }
                 });
@@ -606,20 +624,21 @@ impl RustyScpApp {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("Distant — {}", session_name)).strong(),
+                        egui::RichText::new(self.tf("pane.remote_prefix", &[("name", &session_name)])).strong(),
                     );
                     ui.add_space(8.0);
                     self.remote_edit = remote_path.clone();
+                    let hint = self.t("pathbar.hint_remote");
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.remote_edit)
                             .desired_width(320.0)
-                            .hint_text("Chemin distant…"),
+                            .hint_text(hint),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let target = self.remote_edit.trim().to_string();
                         if !target.is_empty() {
                             self.sessions[active].remote_list_dir(&target);
-                            self.log(format!("cd {}", target));
+                            self.log(self.tf("log.cd", &[("path", &target)]));
                         }
                     }
                 });
@@ -630,7 +649,7 @@ impl RustyScpApp {
     // ----- Drives bar (local) -----
     fn drives_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Lecteurs :");
+            ui.label(self.t("pane.drives_label"));
             for (letter, root) in drive_letters() {
                 if ui.button(&letter).clicked() {
                     let s = &mut self.sessions[self.active];
@@ -639,12 +658,12 @@ impl RustyScpApp {
                 }
             }
             ui.separator();
-            ui.label("Synchroniser");
-            if ui.button("Local → Distant").clicked() {
-                self.log("Synchronisation locale → distante (stub).");
+            ui.label(self.t("pane.sync_label"));
+            if ui.button(&self.t("pane.sync_to_remote")).clicked() {
+                self.log(self.t("log.sync_l2r"));
             }
-            if ui.button("Distant → Local").clicked() {
-                self.log("Synchronisation distante → locale (stub).");
+            if ui.button(&self.t("pane.sync_to_local")).clicked() {
+                self.log(self.t("log.sync_r2l"));
             }
         });
     }
@@ -663,15 +682,15 @@ impl RustyScpApp {
     fn local_pane(&mut self, ui: &mut egui::Ui) {
         let active = self.active;
         let local_path = self.sessions[active].local_path.clone();
-        ui.heading("Local");
+        ui.heading(self.t("pane.local"));
         ui.separator();
         // Drop zone: accepts "R:<remote path>" payloads dragged from the remote pane.
         let local_path_for_drop = local_path.clone();
         let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
             egui::Grid::new("local_grid").num_columns(3).striped(true).show(ui, |ui| {
-                ui.strong("Nom");
-                ui.strong("Taille");
-                ui.strong("Modifié");
+                ui.strong(self.t("pane.col_name"));
+                ui.strong(self.t("pane.col_size"));
+                ui.strong(self.t("pane.col_modified"));
                 ui.end_row();
                 for i in 0..self.sessions[active].local_items.len() {
                     let item = self.sessions[active].local_items[i].clone();
@@ -715,7 +734,7 @@ impl RustyScpApp {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| remote.to_string());
                 let local = local_path_for_drop.join(&name);
-                self.log(format!("Download {remote} -> {}", local.display()));
+                self.log(self.tf("log.download", &[("remote", &remote), ("local", &local.display().to_string())]));
                 self.sessions[active].remote_send(RemoteCmd::Download {
                     remote: remote.to_string(),
                     local,
@@ -723,7 +742,7 @@ impl RustyScpApp {
             }
         }
         ui.separator();
-        ui.small(format!("{}  ({} sélectionné(s))", local_path.display(), self.local_selected.len()));
+        ui.small(self.tf("pane.remote_status", &[("path", &local_path.display().to_string()), ("n", &self.local_selected.len().to_string())]));
     }
 
     fn remote_pane(&mut self, ui: &mut egui::Ui) {
@@ -734,18 +753,18 @@ impl RustyScpApp {
         let proto = self.sessions[active].remote_proto.clone();
         ui.horizontal(|ui| {
             ui.heading(if connected {
-                format!("Distant ({proto})")
+                self.t("pane.remote_connected").replace("{proto}", &proto)
             } else if loading {
-                "Distant — connexion…".to_string()
+                self.t("pane.remote_connecting")
             } else {
-                "Distant — déconnecté".to_string()
+                self.t("pane.remote_disconnected")
             });
             ui.add_space(8.0);
-            if ui.button("↺").on_hover_text("Actualiser").clicked() && connected {
+            if ui.button("↺").on_hover_text(self.t("remote_ops.tip_refresh")).clicked() && connected {
                 let p = self.sessions[active].remote_path.clone();
                 self.sessions[active].remote_list_dir(&p);
             }
-            if ui.button("⬆").on_hover_text("Dossier parent").clicked() && connected {
+            if ui.button("⬆").on_hover_text(self.t("remote_ops.tip_parent_dir")).clicked() && connected {
                 let p = self.sessions[active].remote_path.clone();
                 let parent = remote_parent(&p);
                 if parent != p {
@@ -757,14 +776,14 @@ impl RustyScpApp {
         // Remote operations toolbar (only when connected).
         if connected {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("📁+").on_hover_text("Nouveau dossier").clicked() {
+                if ui.button("📁+").on_hover_text(self.t("remote_ops.tip_mkdir")).clicked() {
                     self.op_dialog = Some(OpDialog {
                         kind: OpKind::Mkdir,
                         path: remote_path.clone(),
                         input: String::new(),
                     });
                 }
-                if ui.button("✎").on_hover_text("Renommer la sélection").clicked() {
+                if ui.button("✎").on_hover_text(self.t("remote_ops.tip_rename")).clicked() {
                     if let Some(name) = self.remote_selected.first().cloned() {
                         let full = join_remote(&remote_path, &name);
                         self.op_dialog = Some(OpDialog {
@@ -774,7 +793,7 @@ impl RustyScpApp {
                         });
                     }
                 }
-                if ui.button("🗑").on_hover_text("Supprimer la sélection").clicked() {
+                if ui.button("🗑").on_hover_text(self.t("remote_ops.tip_delete")).clicked() {
                     let names: Vec<String> = self.remote_selected.clone();
                     for name in &names {
                         let is_dir = self.sessions[active]
@@ -793,7 +812,7 @@ impl RustyScpApp {
                         self.remote_selected.clear();
                     }
                 }
-                if ui.button("🔒").on_hover_text("Chmod la sélection").clicked() {
+                if ui.button("🔒").on_hover_text(self.t("remote_ops.tip_chmod")).clicked() {
                     if let Some(name) = self.remote_selected.first().cloned() {
                         let full = join_remote(&remote_path, &name);
                         self.op_dialog = Some(OpDialog {
@@ -806,14 +825,14 @@ impl RustyScpApp {
                 ui.separator();
                 if ui
                     .button("⬇")
-                    .on_hover_text("Télécharger la sélection vers le panneau local")
+                    .on_hover_text(self.t("remote_ops.tip_download"))
                     .clicked()
                 {
                     self.download_remote_selection(active);
                 }
                 if ui
                     .button("⬆")
-                    .on_hover_text("Téléverser la sélection locale vers le distant")
+                    .on_hover_text(self.t("remote_ops.tip_upload"))
                     .clicked()
                 {
                     self.upload_local_selection(active);
@@ -824,15 +843,15 @@ impl RustyScpApp {
         if loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Chargement…");
+                ui.label(self.t("pane.loading"));
             });
         }
         if !connected && !loading {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
-                    ui.label("Aucune session distante ouverte.");
-                    if ui.button("Ouvrir une session…").clicked() {
+                    ui.label(self.t("pane.remote_empty"));
+                    if ui.button(&self.t("pane.remote_open_session")).clicked() {
                         self.open_session_dialog = true;
                     }
                 });
@@ -846,9 +865,9 @@ impl RustyScpApp {
         let remote_path_for_drop = remote_path.clone();
         let (inner, dropped) = ui.dnd_drop_zone::<String, _>(egui::Frame::default(), |ui| {
             egui::Grid::new("remote_grid").num_columns(3).striped(true).show(ui, |ui| {
-                ui.strong("Nom");
-                ui.strong("Taille");
-                ui.strong("Modifié");
+                ui.strong(self.t("pane.col_name"));
+                ui.strong(self.t("pane.col_size"));
+                ui.strong(self.t("pane.col_modified"));
                 ui.end_row();
                 for i in 0..self.sessions[active].remote_items.len() {
                     let item = self.sessions[active].remote_items[i].clone();
@@ -872,14 +891,14 @@ impl RustyScpApp {
                             let new_path = full_remote.clone();
                             self.sessions[active].remote_list_dir(&new_path);
                             self.remote_selected.clear();
-                            self.log(format!("cd {new_path}"));
+                            self.log(self.tf("log.cd", &[("path", &new_path)]));
                         } else {
                             click_select(&mut self.remote_selected, &item.name, ctrl);
                         }
                     }
                     if resp.double_clicked() && !item.is_dir {
                         let local = local_path_for_drop.join(&item.name);
-                        self.log(format!("Download {full_remote} -> {}", local.display()));
+                        self.log(self.tf("log.download", &[("remote", &full_remote), ("local", &local.display().to_string())]));
                         self.sessions[active].remote_send(RemoteCmd::Download {
                             remote: full_remote.clone(),
                             local,
@@ -895,7 +914,7 @@ impl RustyScpApp {
         if let Some(payload) = dropped {
             if let Some(name) = payload.strip_prefix("L:") {
                 let local = local_path_for_drop.join(name);
-                self.log(format!("Upload {} -> {remote_path_for_drop}", local.display()));
+                self.log(self.tf("log.upload", &[("local", &local.display().to_string()), ("dir", &remote_path_for_drop)]));
                 self.sessions[active].remote_send(RemoteCmd::Upload {
                     local,
                     remote_dir: remote_path_for_drop.clone(),
@@ -903,10 +922,9 @@ impl RustyScpApp {
             }
         }
         ui.separator();
-        ui.small(format!(
-            "{}  ({} sélectionné(s))",
-            remote_path,
-            self.remote_selected.len()
+        ui.small(self.tf(
+            "pane.remote_status",
+            &[("path", &remote_path), ("n", &self.remote_selected.len().to_string())]
         ));
     }
 
@@ -917,7 +935,7 @@ impl RustyScpApp {
             self.remote_selected.clone()
         };
         if names.is_empty() {
-            self.log("Aucun fichier distant sélectionné.".to_string());
+            self.log(self.t("log.no_remote_selected"));
             return;
         }
         let remote_dir = self.sessions[active].remote_path.clone();
@@ -925,7 +943,7 @@ impl RustyScpApp {
         for name in names {
             let remote = join_remote(&remote_dir, &name);
             let local = local_dir.join(&name);
-            self.log(format!("Download {remote} -> {}", local.display()));
+            self.log(self.tf("log.download", &[("remote", &remote), ("local", &local.display().to_string())]));
             self.sessions[active].remote_send(RemoteCmd::Download { remote, local });
         }
         self.remote_selected.clear();
@@ -938,7 +956,7 @@ impl RustyScpApp {
             self.local_selected.clone()
         };
         if names.is_empty() {
-            self.log("Aucun fichier local sélectionné.".to_string());
+            self.log(self.t("log.no_local_selected"));
             return;
         }
         let remote_dir = self.sessions[active].remote_path.clone();
@@ -948,7 +966,7 @@ impl RustyScpApp {
             if !local.is_file() {
                 continue;
             }
-            self.log(format!("Upload {} -> {remote_dir}", local.display()));
+            self.log(self.tf("log.upload", &[("local", &local.display().to_string()), ("dir", &remote_dir)]));
             self.sessions[active].remote_send(RemoteCmd::Upload {
                 local,
                 remote_dir: remote_dir.clone(),
@@ -960,7 +978,7 @@ impl RustyScpApp {
     // ----- Transfer progress -----
     fn transfers_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Transferts :");
+            ui.strong(self.t("transfers.title"));
             for t in &self.active_transfers {
                 let frac = if t.total > 0 {
                     (t.done as f32 / t.total as f32).clamp(0.0, 1.0)
@@ -989,9 +1007,9 @@ impl RustyScpApp {
     // ----- Console -----
     fn console_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Console");
+            ui.strong(self.t("console.title"));
             ui.separator();
-            if ui.button("Effacer").clicked() {
+            if ui.button(&self.t("console.clear")).clicked() {
                 self.console_lines.clear();
             }
         });
@@ -1001,10 +1019,11 @@ impl RustyScpApp {
             }
         });
         ui.horizontal(|ui| {
+            let hint = self.t("console.hint_command");
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.console_input)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Commande…"),
+                    .hint_text(hint),
             );
             let cmd = self.console_input.trim().to_string();
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !cmd.is_empty() {
@@ -1021,11 +1040,11 @@ impl RustyScpApp {
             ui.separator();
             let s = &self.sessions[self.active];
             ui.label(if s.remote_connected() {
-                format!("{} ({}) — {}", s.name, s.remote_proto, s.remote_path)
+                self.tf("general.status_connected", &[("name", &s.name), ("proto", &s.remote_proto), ("path", &s.remote_path)])
             } else if s.remote_loading {
-                format!("{} — connexion…", s.name)
+                self.tf("general.status_connecting", &[("name", &s.name)])
             } else {
-                "Non connecté".to_string()
+                self.t("general.status_disconnected")
             });
         });
     }
@@ -1034,20 +1053,20 @@ impl RustyScpApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.open_session_dialog {
             let mut open = true;
-            egui::Window::new("Nouvelle session")
+            egui::Window::new(self.t("session_dialog.title"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .open(&mut open)
                 .show(ctx, |ui| {
                     egui::Grid::new("session_grid").num_columns(2).show(ui, |ui| {
-                        ui.label("Nom de session :");
+                        ui.label(self.t("session_dialog.name"));
                         ui.text_edit_singleline(&mut self.session_name_input);
                         ui.end_row();
-                        ui.label("Hôte :");
+                        ui.label(self.t("session_dialog.host"));
                         ui.text_edit_singleline(&mut self.host_input);
                         ui.end_row();
-                        ui.label("Protocole :");
+                        ui.label(self.t("session_dialog.protocol"));
                         ui.horizontal(|ui| {
                             for p in [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps] {
                                 if ui
@@ -1060,17 +1079,17 @@ impl RustyScpApp {
                             }
                         });
                         ui.end_row();
-                        ui.label("Port :");
+                        ui.label(self.t("session_dialog.port"));
                         ui.text_edit_singleline(&mut self.port_input);
                         ui.end_row();
-                        ui.label("Nom d'utilisateur :");
+                        ui.label(self.t("session_dialog.user"));
                         ui.text_edit_singleline(&mut self.user_input);
                         ui.end_row();
-                        ui.label("Authentification :");
+                        ui.label(self.t("session_dialog.auth"));
                         ui.horizontal(|ui| {
                             for (kind, label) in [
-                                (AuthKind::Password, "Mot de passe"),
-                                (AuthKind::PrivateKey, "Clé privée"),
+                                (AuthKind::Password, self.t("session_dialog.auth_password")),
+                                (AuthKind::PrivateKey, self.t("session_dialog.auth_private_key")),
                             ] {
                                 if ui.selectable_label(self.auth_kind == kind, label).clicked() {
                                     self.auth_kind = kind;
@@ -1080,19 +1099,19 @@ impl RustyScpApp {
                         ui.end_row();
                         match self.auth_kind {
                             AuthKind::Password => {
-                                ui.label("Mot de passe :");
+                                ui.label(self.t("session_dialog.password_field"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.pass_input).password(true),
                                 );
                             }
                             AuthKind::PrivateKey => {
-                                ui.label("Fichier de clé :");
+                                ui.label(self.t("session_dialog.key_file"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.key_path_input)
                                         .hint_text("C:\\Users\\moi\\.ssh\\id_ed25519"),
                                 );
                                 ui.end_row();
-                                ui.label("Passphrase :");
+                                ui.label(self.t("session_dialog.passphrase"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.key_pass_input)
                                         .password(true),
@@ -1103,10 +1122,10 @@ impl RustyScpApp {
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        if ui.button(self.t("common.ok")).clicked() {
                             let host = self.host_input.trim().to_string();
                             if host.is_empty() {
-                                self.log("Hôte requis.".to_string());
+                                self.log(self.t("session_dialog.host_required"));
                             } else {
                                 let port: u16 = self
                                     .port_input
@@ -1144,10 +1163,10 @@ impl RustyScpApp {
                                 self.sessions.push(s);
                                 self.active = self.sessions.len() - 1;
                                 self.open_session_dialog = false;
-                                self.log(format!("Session « {} » — connexion {}:{}…", name, host, port));
+                                self.log(self.tf("log.session_opening", &[("name", &name), ("host", &host), ("port", &port.to_string())]));
                             }
                         }
-                        if ui.button("Annuler").clicked() {
+                        if ui.button(self.t("common.cancel")).clicked() {
                             self.open_session_dialog = false;
                         }
                     });
@@ -1164,7 +1183,7 @@ impl RustyScpApp {
             {
                 let q = self.sessions[idx].pending_hostkey.as_ref().unwrap();
                 let mut open = true;
-                egui::Window::new("Vérification de la clé d'hôte")
+                egui::Window::new(self.t("hostkey_dialog.title"))
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1173,22 +1192,22 @@ impl RustyScpApp {
                         if q.changed {
                             ui.colored_label(
                                 egui::Color32::YELLOW,
-                                "ATTENTION : la clé de ce serveur a CHANGÉ depuis la dernière connexion !",
+                                self.t("hostkey_dialog.changed_warn"),
                             );
                             ui.add_space(6.0);
                         } else {
-                            ui.label("Clé d'hôte inconnue pour ce serveur.");
+                            ui.label(self.t("hostkey_dialog.unknown"));
                         }
-                        ui.label(format!("Serveur : {}:{}", q.host, q.port));
-                        ui.label(format!("Type : {}", q.algo));
+                        ui.label(self.tf("hostkey_dialog.server", &[("host", &q.host), ("port", &q.port.to_string())]));
+                        ui.label(self.tf("hostkey_dialog.type", &[("algo", &q.algo)]));
                         ui.label(egui::RichText::new(&q.fingerprint).monospace().strong());
-                        ui.label("Empreinte SHA256 — comparez-la avec la clé affichée sur le serveur.");
+                        ui.label(self.t("hostkey_dialog.fingerprint_hint"));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Faire confiance et connecter").clicked() {
+                            if ui.button(self.t("hostkey_dialog.trust")).clicked() {
                                 trust = true;
                             }
-                            if ui.button("Rejeter").clicked() {
+                            if ui.button(self.t("hostkey_dialog.reject")).clicked() {
                                 reject = true;
                             }
                         });
@@ -1212,9 +1231,9 @@ impl RustyScpApp {
         if let Some((kind, op_path, mut input)) = op_snapshot {
             let mut open = true;
             let title = match kind {
-                OpKind::Mkdir => "Nouveau dossier distant",
-                OpKind::Rename => "Renommer",
-                OpKind::Chmod => "Permissions (chmod)",
+                OpKind::Mkdir => self.t("op_dialog.mkdir_title"),
+                OpKind::Rename => self.t("op_dialog.rename_title"),
+                OpKind::Chmod => self.t("op_dialog.chmod_title"),
             };
             let mut confirmed = false;
             let mut cancelled = false;
@@ -1224,22 +1243,22 @@ impl RustyScpApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(format!("Chemin : {op_path}"));
+                    ui.label(self.tf("op_dialog.path_label", &[("path", &op_path)]));
                     ui.add_space(6.0);
                     let hint = match kind {
-                        OpKind::Mkdir => "Nom du dossier…",
-                        OpKind::Rename => "Nouveau nom…",
-                        OpKind::Chmod => "Mode octal, ex. 755…",
+                        OpKind::Mkdir => self.t("op_dialog.hint_mkdir"),
+                        OpKind::Rename => self.t("op_dialog.hint_rename"),
+                        OpKind::Chmod => self.t("op_dialog.hint_chmod"),
                     };
                     ui.add(
                         egui::TextEdit::singleline(&mut input).hint_text(hint),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
+                        if ui.button(self.t("common.ok")).clicked() {
                             confirmed = true;
                         }
-                        if ui.button("Annuler").clicked() {
+                        if ui.button(self.t("common.cancel")).clicked() {
                             cancelled = true;
                         }
                     });
@@ -1278,9 +1297,7 @@ impl RustyScpApp {
                                     mode,
                                 });
                             } else {
-                                self.log(
-                                    "Mode chmod invalide (octal attendu, ex. 755).",
-                                );
+                                self.log(self.t("op_dialog.chmod_invalid"));
                             }
                         }
                     }
@@ -1289,6 +1306,14 @@ impl RustyScpApp {
                 self.op_dialog = None;
             }
         }
+    }
+
+    fn t(&self, key: &str) -> String {
+        tr(self.lang, key)
+    }
+
+    fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
+        trf(self.lang, key, args)
     }
 
     fn log(&mut self, msg: impl Into<String>) {
