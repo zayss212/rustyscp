@@ -372,6 +372,8 @@ struct RustyScpApp {
     bookmarks: Vec<(String, String)>,
     bookmarks_open: bool,
     bookmark_name_input: String,
+    /// Remote-to-remote copy/move dialog.
+    remote_copy_dlg: Option<RemoteCopyDlg>,
     /// Pending delete confirmation (local or remote paths).
     confirm_delete: Option<ConfirmDelete>,
     /// Remote path currently being STATted for the properties dialog.
@@ -490,6 +492,15 @@ enum SiteAction {
     Duplicate(usize),
     Delete(usize),
     Import,
+}
+
+/// Remote-to-remote copy/move dialog state.
+struct RemoteCopyDlg {
+    /// true = move (rename), false = copy.
+    mv: bool,
+    /// (full source path, display name, is_dir) for each selected item.
+    items: Vec<(String, String, bool)>,
+    target_dir: String,
 }
 
 struct SiteDialog {
@@ -670,6 +681,7 @@ impl RustyScpApp {
             bookmarks: load_bookmarks(),
             bookmarks_open: false,
             bookmark_name_input: String::new(),
+            remote_copy_dlg: None,
             confirm_delete: None,
             props_pending: None,
             sync_open: false,
@@ -998,6 +1010,23 @@ impl RustyScpApp {
                         self.custom_cmds_open = true;
                         ui.close();
                     }
+                    let mut copy_kind = None;
+                    if ui
+                        .add_enabled(connected, egui::Button::new(self.t("commands_menu.copy_remote")))
+                        .clicked()
+                    {
+                        copy_kind = Some(false);
+                    }
+                    if ui
+                        .add_enabled(connected, egui::Button::new(self.t("commands_menu.move_remote")))
+                        .clicked()
+                    {
+                        copy_kind = Some(true);
+                    }
+                    if let Some(mv) = copy_kind {
+                        self.open_remote_copy_dialog(mv);
+                        ui.close();
+                    }
                     if !self.custom_cmds.is_empty() {
                         ui.separator();
                         let cmds = self.custom_cmds.clone();
@@ -1042,6 +1071,15 @@ impl RustyScpApp {
                                 Err(err) => self.log(format!("Import failed: {err}")),
                             }
                         }
+                    }
+                    ui.separator();
+                    if ui.button(&self.t("session_menu.save_workspace")).clicked() {
+                        self.save_workspace();
+                        ui.close();
+                    }
+                    if ui.button(&self.t("session_menu.open_workspace")).clicked() {
+                        self.open_workspace();
+                        ui.close();
                     }
                 });
                 ui.menu_button(&self.t("menu.options"), |ui| {
@@ -2300,6 +2338,7 @@ impl RustyScpApp {
         self.url_dialog_ui(ctx);
         self.bookmarks_ui(ctx);
         self.custom_cmds_ui(ctx);
+        self.remote_copy_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -2331,6 +2370,114 @@ impl RustyScpApp {
             .position(|s| s.full_name() == site.full_name())
             .unwrap_or(usize::MAX);
         self.open_session_dialog = true;
+    }
+
+    // ----- Workspace (saved set of open sessions) -----
+
+    /// Saves every session that has connection parameters: tabs are
+    /// stored as `workspace.N` lines, secrets go to the keyring under
+    /// `workspace:{i}` / `workspacek:{i}` accounts.
+    fn save_workspace(&mut self) {
+        let mut lines = Vec::new();
+        let mut secrets: Vec<(usize, String, String)> = Vec::new();
+        for s in &self.sessions {
+            let Some(p) = &s.conn_params else { continue };
+            let (auth_tag, key_path, password, key_pass) = match &p.auth {
+                AuthMethod::Password(pw) => ("password", String::new(), pw.clone(), String::new()),
+                AuthMethod::PrivateKey { path, passphrase } => (
+                    "key",
+                    path.clone(),
+                    String::new(),
+                    passphrase.clone().unwrap_or_default(),
+                ),
+            };
+            lines.push(format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                s.name,
+                p.protocol.label(),
+                p.host,
+                p.port,
+                p.user,
+                auth_tag,
+                key_path,
+                s.remote_path,
+                s.local_path.display()
+            ));
+            secrets.push((lines.len() - 1, password, key_pass));
+        }
+        save_named_list("workspace", &lines);
+        for (i, pw, kpp) in secrets {
+            let acct = format!("workspace:{i}");
+            if pw.is_empty() {
+                site_manager::keyring_delete_account(&acct);
+            } else {
+                let _ = site_manager::keyring_set_account(&acct, &pw);
+            }
+            let acct = format!("workspacek:{i}");
+            if kpp.is_empty() {
+                site_manager::keyring_delete_account(&acct);
+            } else {
+                let _ = site_manager::keyring_set_account(&acct, &kpp);
+            }
+        }
+        self.log(self.tf("log.workspace_saved", &[("n", &lines.len().to_string())]));
+    }
+
+    /// Restores a saved workspace: recreates the tabs and reconnects
+    /// every session (passwords come back from the keyring).
+    fn open_workspace(&mut self) {
+        let items = load_named_list("workspace");
+        if items.is_empty() {
+            self.log(self.t("log.workspace_empty"));
+            return;
+        }
+        let mut restored = 0usize;
+        self.sessions.clear();
+        for (i, line) in items.iter().enumerate() {
+            let f: Vec<&str> = line.split('|').collect();
+            if f.len() < 9 {
+                continue;
+            }
+            let proto = match f[1] {
+                "SCP" => Protocol::Scp,
+                "FTP" => Protocol::Ftp,
+                "FTPS" => Protocol::Ftps,
+                "WebDAV" => Protocol::Webdav,
+                "WebDAVS" => Protocol::Webdavs,
+                _ => Protocol::Sftp,
+            };
+            let port: u16 = f[3].parse().unwrap_or_else(|_| proto.default_port());
+            let auth = if f[5] == "key" {
+                AuthMethod::PrivateKey {
+                    path: f[6].to_string(),
+                    passphrase: site_manager::keyring_get_account(&format!("workspacek:{i}")),
+                }
+            } else {
+                AuthMethod::Password(
+                    site_manager::keyring_get_account(&format!("workspace:{i}"))
+                        .unwrap_or_default(),
+                )
+            };
+            let mut s = Session::new(f[0]);
+            s.local_path = PathBuf::from(f[8]);
+            s.remote_path = f[7].to_string();
+            s.refresh_local();
+            s.connect_remote(ConnectParams {
+                protocol: proto,
+                host: f[2].to_string(),
+                port,
+                user: f[4].to_string(),
+                auth,
+                proxy: None,
+            });
+            self.sessions.push(s);
+            restored += 1;
+        }
+        if self.sessions.is_empty() {
+            self.sessions.push(Session::new(&self.t("general.session_local")));
+        }
+        self.active = 0;
+        self.log(self.tf("log.workspace_opened", &[("n", &restored.to_string())]));
     }
 
     fn save_sites(&mut self) {
@@ -3582,6 +3729,97 @@ impl RustyScpApp {
         self.sessions[active].remote_send(RemoteCmd::Exec {
             command: cmd.to_string(),
         });
+    }
+
+    /// Opens the remote copy/move dialog for the current remote selection.
+    fn open_remote_copy_dialog(&mut self, mv: bool) {
+        let active = self.active;
+        if self.remote_selected.is_empty() {
+            self.log(self.t("rcopy.nothing_selected"));
+            return;
+        }
+        let s = &self.sessions[active];
+        let mut items = Vec::new();
+        for name in &self.remote_selected {
+            let full = join_remote(&s.remote_path, name);
+            let is_dir = s
+                .remote_items
+                .iter()
+                .find(|i| i.name == *name)
+                .map(|i| i.is_dir)
+                .unwrap_or(false);
+            items.push((full, name.clone(), is_dir));
+        }
+        self.remote_copy_dlg = Some(RemoteCopyDlg {
+            mv,
+            items,
+            target_dir: s.remote_path.clone(),
+        });
+    }
+
+    fn remote_copy_ui(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.remote_copy_dlg.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let title = if dlg.mv {
+            self.t("rcopy.move_title")
+        } else {
+            self.t("rcopy.copy_title")
+        };
+        let mut target_dir = dlg.target_dir.clone();
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(self.t("rcopy.target_dir"));
+                ui.text_edit_singleline(&mut target_dir);
+                ui.separator();
+                for (_, name, is_dir) in &dlg.items {
+                    ui.horizontal(|ui| {
+                        ui.label(if *is_dir { "📁" } else { "📄" });
+                        ui.monospace(name);
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("common.ok")).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button(self.t("common.cancel")).clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if confirmed && !target_dir.trim().is_empty() {
+            let target = target_dir.trim().to_string();
+            for (from, name, is_dir) in &dlg.items {
+                let to = join_remote(&target, name);
+                if dlg.mv {
+                    self.sessions[self.active].remote_send(RemoteCmd::Rename {
+                        from: from.clone(),
+                        to,
+                    });
+                } else {
+                    self.sessions[self.active].remote_send(RemoteCmd::CopyRemote {
+                        from: from.clone(),
+                        to,
+                        is_dir: *is_dir,
+                    });
+                }
+            }
+            self.log(self.tf(
+                if dlg.mv { "rcopy.moved" } else { "rcopy.copied" },
+                &[("n", &dlg.items.len().to_string()), ("dir", &target)],
+            ));
+        }
+        if open && !confirmed && !cancelled {
+            self.remote_copy_dlg = Some(dlg);
+        }
     }
 
     fn url_dialog_ui(&mut self, ctx: &egui::Context) {

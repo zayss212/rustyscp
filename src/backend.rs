@@ -107,6 +107,8 @@ pub enum RemoteCmd {
     /// Creates the directory and any missing parents (like WinSCP).
     Mkdir(String),
     Rename { from: String, to: String },
+    /// Server-side copy of a remote path; `to` is the full destination.
+    CopyRemote { from: String, to: String, is_dir: bool },
     /// Deletes a file, or a directory recursively (like WinSCP).
     Remove { path: String, is_dir: bool },
     Chmod { path: String, mode: u32 },
@@ -480,6 +482,13 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                 let result = with_conn(&mut conn, |c| remote_rename(c, &from, &to));
                 let _ = evt_tx.send(RemoteEvent::OpDone {
                     description: format!("RENAME {from} -> {to}"),
+                    result,
+                });
+            }
+            RemoteCmd::CopyRemote { from, to, is_dir } => {
+                let result = with_conn(&mut conn, |c| remote_copy(c, &from, &to, is_dir));
+                let _ = evt_tx.send(RemoteEvent::OpDone {
+                    description: format!("COPY {from} -> {to}"),
                     result,
                 });
             }
@@ -1038,31 +1047,34 @@ fn http_connect_handshake(
     Ok(())
 }
 
+/// Opens a blocking TCP stream to `host:port` through `px`.
+pub(crate) fn proxy_connect_stream(
+    px: &ProxyParams,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, String> {
+    let mut s = TcpStream::connect((px.host.as_str(), px.port))
+        .map_err(|e| format!("proxy connect {}:{}: {e}", px.host, px.port))?;
+    s.set_read_timeout(Some(Duration::from_secs(30)))
+        .and_then(|_| s.set_write_timeout(Some(Duration::from_secs(30))))
+        .map_err(|e| format!("proxy timeout: {e}"))?;
+    match px.kind {
+        ProxyKind::Socks5 => socks5_handshake(&mut s, px, host, port)?,
+        ProxyKind::Http => http_connect_handshake(&mut s, px, host, port)?,
+    }
+    s.set_read_timeout(None)
+        .and_then(|_| s.set_write_timeout(None))
+        .map_err(|e| format!("proxy timeout: {e}"))?;
+    Ok(s)
+}
+
 /// Opens a blocking TCP stream to the target, through the configured
 /// proxy when present. Timeouts are applied during the proxy handshake.
 fn connect_tcp(p: &ConnectParams) -> Result<TcpStream, String> {
     match &p.proxy {
         None => TcpStream::connect((p.host.as_str(), p.port))
             .map_err(|e| format!("connect {}:{}: {e}", p.host, p.port)),
-        Some(px) => {
-            let mut s = TcpStream::connect((px.host.as_str(), px.port))
-                .map_err(|e| format!("proxy connect {}:{}: {e}", px.host, px.port))?;
-            s.set_read_timeout(Some(Duration::from_secs(30)))
-                .and_then(|_| s.set_write_timeout(Some(Duration::from_secs(30))))
-                .map_err(|e| format!("proxy timeout: {e}"))?;
-            match px.kind {
-                ProxyKind::Socks5 => {
-                    socks5_handshake(&mut s, px, &p.host, p.port)?
-                }
-                ProxyKind::Http => {
-                    http_connect_handshake(&mut s, px, &p.host, p.port)?
-                }
-            }
-            s.set_read_timeout(None)
-                .and_then(|_| s.set_write_timeout(None))
-                .map_err(|e| format!("proxy timeout: {e}"))?;
-            Ok(s)
-        }
+        Some(px) => proxy_connect_stream(px, &p.host, p.port),
     }
 }
 
@@ -2147,12 +2159,35 @@ fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
                 suppaftp::NativeTlsConnector::from(connector),
                 &p.host,
             )?;
+            if let Some(px) = p.proxy.clone() {
+                ftp = ftp.passive_stream_builder(move |addr| {
+                    proxy_connect_stream(&px, &addr.ip().to_string(), addr.port())
+                        .map_err(|e| {
+                            suppaftp::FtpError::ConnectionError(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                e,
+                            ))
+                        })
+                });
+            }
             ftp.login(&p.user, &password)?;
             ftp.transfer_type(suppaftp::types::FileType::Binary)?;
             Ok(FtpConn::Tls(ftp))
         }
         _ => {
-            let mut ftp = suppaftp::FtpStream::connect_with_stream(tcp)?;
+            let ftp = suppaftp::FtpStream::connect_with_stream(tcp)?;
+            let mut ftp = ftp;
+            if let Some(px) = p.proxy.clone() {
+                ftp = ftp.passive_stream_builder(move |addr| {
+                    proxy_connect_stream(&px, &addr.ip().to_string(), addr.port())
+                        .map_err(|e| {
+                            suppaftp::FtpError::ConnectionError(std::io::Error::new(
+                                std::io::ErrorKind::Other,
+                                e,
+                            ))
+                        })
+                });
+            }
             ftp.login(&p.user, &password)?;
             ftp.transfer_type(suppaftp::types::FileType::Binary)?;
             Ok(FtpConn::Plain(ftp))
@@ -2581,6 +2616,93 @@ fn remote_rename(c: &mut Conn, from: &str, to: &str) -> Result<(), String> {
         },
         Conn::Dav(d) => dav_rename(d, from, to),
     }
+}
+
+/// Copies a remote path to another remote location. Directories are
+/// copied recursively; SFTP streams the data through the client while
+/// SCP/DAV delegate to server-side primitives.
+fn remote_copy(c: &mut Conn, from: &str, to: &str, is_dir: bool) -> Result<(), String> {
+    match c {
+        Conn::Sftp(s) => s.rt.block_on(async {
+            sftp_copy_recursive(&s.sftp, from, to, is_dir).await
+        }),
+        Conn::Scp(s) => s.rt.block_on(async {
+            let flag = if is_dir { " -r" } else { "" };
+            scp_exec_text(
+                &s.handle,
+                &format!("cp{flag} -p -- {} {}", scp_quote(from), scp_quote(to)),
+            )
+            .await
+            .map(|_| ())
+        }),
+        Conn::Ftp(f) => ftp_remote_copy(f, from, to),
+        // COPY on a collection is recursive per RFC 4918.
+        Conn::Dav(d) => dav_copy(d, from, to),
+    }
+}
+
+/// SFTP has no server-side copy: stream each file through the client.
+async fn sftp_copy_recursive(
+    sftp: &russh_sftp::client::SftpSession,
+    from: &str,
+    to: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    use tokio::io::{AsyncWriteExt, copy};
+    let md = sftp
+        .symlink_metadata(from)
+        .await
+        .map_err(|e| format!("stat {from}: {e}"))?;
+    if !is_dir || !md.is_dir() {
+        let mut src = sftp
+            .open(from)
+            .await
+            .map_err(|e| format!("open {from}: {e}"))?;
+        let mut dst = sftp
+            .create(to)
+            .await
+            .map_err(|e| format!("create {to}: {e}"))?;
+        copy(&mut src, &mut dst)
+            .await
+            .map_err(|e| format!("copy {from} -> {to}: {e}"))?;
+        dst.shutdown()
+            .await
+            .map_err(|e| format!("close {to}: {e}"))?;
+        return Ok(());
+    }
+    sftp_mkdir_p(sftp, to).await;
+    let rd = sftp
+        .read_dir(from)
+        .await
+        .map_err(|e| format!("list {from}: {e}"))?;
+    for e in rd {
+        let name = e.file_name().to_string();
+        let child_from = join_remote(from, &name);
+        let child_to = join_remote(to, &name);
+        if e.metadata().is_dir() {
+            Box::pin(sftp_copy_recursive(sftp, &child_from, &child_to, true)).await?;
+        } else {
+            Box::pin(sftp_copy_recursive(sftp, &child_from, &child_to, false)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// FTP has no portable copy: try the common `SITE CPFR/CPTO` extension.
+fn ftp_remote_copy(f: &mut FtpConn, from: &str, to: &str) -> Result<(), String> {
+    let res = match f {
+        FtpConn::Plain(f) => (|| {
+            f.site(format!("CPFR {from}"))?;
+            f.site(format!("CPTO {to}"))
+        })(),
+        FtpConn::Tls(f) => (|| {
+            f.site(format!("CPFR {from}"))?;
+            f.site(format!("CPTO {to}"))
+        })(),
+    };
+    res.map(|_| ()).map_err(|e| {
+        format!("remote copy failed (server may not support SITE CPFR/CPTO): {e}")
+    })
 }
 
 /// Deletes a file, or a directory recursively (contents first),

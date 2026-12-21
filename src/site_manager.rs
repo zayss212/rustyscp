@@ -160,7 +160,7 @@ fn keyring_account_proxy(site_key: &str) -> String {
     format!("siteproxy:{site_key}")
 }
 
-fn keyring_get_account(service_account: &str) -> Option<String> {
+pub(crate) fn keyring_get_account(service_account: &str) -> Option<String> {
     keyring::Entry::new(KEYRING_SERVICE, service_account)
         .ok()
         .and_then(|e| e.get_password().ok())
@@ -175,7 +175,7 @@ fn keyring_get_proxy(site_key: &str) -> Option<String> {
     keyring_get_account(&keyring_account_proxy(site_key))
 }
 
-fn keyring_set_account(service_account: &str, password: &str) -> bool {
+pub(crate) fn keyring_set_account(service_account: &str, password: &str) -> bool {
     keyring::Entry::new(KEYRING_SERVICE, service_account)
         .and_then(|e| e.set_password(password))
         .is_ok()
@@ -189,7 +189,7 @@ fn keyring_set_proxy(site_key: &str, password: &str) -> bool {
     keyring_set_account(&keyring_account_proxy(site_key), password)
 }
 
-fn keyring_delete_account(service_account: &str) {
+pub(crate) fn keyring_delete_account(service_account: &str) {
     if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, service_account) {
         let _ = e.delete_credential();
     }
