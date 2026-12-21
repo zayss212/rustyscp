@@ -460,6 +460,9 @@ struct RustyScpApp {
     tunnel_local: String,
     tunnel_remote_host: String,
     tunnel_remote_port: String,
+    /// Seconds between remote directory refreshes (0 = off).
+    auto_refresh_secs: u64,
+    last_auto_refresh: std::time::Instant,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -598,6 +601,8 @@ struct ActiveTransfer {
     done: u64,
     total: u64,
     paused: bool,
+    /// Transfer start time, for the speed display.
+    started: std::time::Instant,
 }
 
 /// A finished transfer kept in the queue panel; `cmd` can be resent
@@ -816,6 +821,10 @@ impl RustyScpApp {
             tunnel_local: String::new(),
             tunnel_remote_host: String::new(),
             tunnel_remote_port: String::new(),
+            auto_refresh_secs: i18n::load_pref("AutoRefreshSecs")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            last_auto_refresh: std::time::Instant::now(),
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -932,6 +941,7 @@ impl RustyScpApp {
                                 done,
                                 total,
                                 paused: false,
+                                started: std::time::Instant::now(),
                             });
                         }
                     }
@@ -1061,6 +1071,21 @@ impl eframe::App for RustyScpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().set_theme(self.pref_theme);
         self.poll_remote_events();
+        // "Keep remote directory up to date": periodic re-listing.
+        if self.auto_refresh_secs > 0
+            && self.last_auto_refresh.elapsed()
+                >= std::time::Duration::from_secs(self.auto_refresh_secs)
+        {
+            self.last_auto_refresh = std::time::Instant::now();
+            for i in 0..self.sessions.len() {
+                if self.sessions[i].remote_connected()
+                    && !self.sessions[i].remote_path.is_empty()
+                {
+                    let p = self.sessions[i].remote_path.clone();
+                    self.sessions[i].remote_list_dir(&p);
+                }
+            }
+        }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         self.keyboard_shortcuts(ui);
         self.menu_bar(ui);
@@ -1205,6 +1230,19 @@ impl RustyScpApp {
                     {
                         self.tunnel_dialog = true;
                         self.sessions[self.active].tunnel_list();
+                        ui.close();
+                    }
+                    let ssh_conn = self.sessions[self.active]
+                        .conn_params
+                        .as_ref()
+                        .map(|p| matches!(p.protocol, Protocol::Sftp | Protocol::Scp))
+                        .unwrap_or(false);
+                    if ui
+                        .add_enabled(ssh_conn, egui::Button::new(self.t("commands_menu.open_putty")))
+                        .clicked()
+                    {
+                        let active = self.active;
+                        self.open_in_putty(active);
                         ui.close();
                     }
                     if !self.custom_cmds.is_empty() {
@@ -1854,6 +1892,27 @@ impl RustyScpApp {
         self.remote_selected.clear();
     }
 
+    /// Spawns PuTTY with the session's SSH parameters (WinSCP "Open in PuTTY").
+    fn open_in_putty(&mut self, active: usize) {
+        let Some(p) = self.sessions[active].conn_params.clone() else {
+            return;
+        };
+        if !matches!(p.protocol, Protocol::Sftp | Protocol::Scp) {
+            return;
+        }
+        let target = format!("{}@{}", p.user, p.host);
+        match std::process::Command::new("putty")
+            .arg("-ssh")
+            .arg("-P")
+            .arg(p.port.to_string())
+            .arg(&target)
+            .spawn()
+        {
+            Ok(_) => self.log(self.tf("log.putty_opened", &[("target", &target)])),
+            Err(e) => self.log(self.tf("log.putty_failed", &[("err", &e.to_string())])),
+        }
+    }
+
     /// Ctrl+C: copy the selection of the focused pane to the clipboard.
     fn clipboard_copy(&mut self, active: usize) {
         match self.pane_focus {
@@ -2055,6 +2114,7 @@ impl RustyScpApp {
             done: 0,
             total: 0,
             paused: false,
+            started: std::time::Instant::now(),
         });
     }
 
@@ -2123,10 +2183,17 @@ impl RustyScpApp {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(if t.name.is_empty() { "…".into() } else { t.name.clone() });
+                                let elapsed = t.started.elapsed().as_secs_f64().max(0.5);
+                                let speed = if t.done > 0 {
+                                    format!(" ({}/s)", format_size((t.done as f64 / elapsed) as u64))
+                                } else {
+                                    String::new()
+                                };
                                 ui.small(format!(
-                                    "{} / {}",
+                                    "{} / {}{}",
                                     format_size(t.done),
-                                    if t.total > 0 { format_size(t.total) } else { "?".into() }
+                                    if t.total > 0 { format_size(t.total) } else { "?".into() },
+                                    speed
                                 ));
                             });
                             ui.add(
@@ -2332,6 +2399,7 @@ impl RustyScpApp {
         let mut show_hidden = self.pref_show_hidden;
         let mut confirm_delete = self.pref_confirm_delete;
         let mut log_file = self.log_file.clone();
+        let mut auto_refresh = self.auto_refresh_secs.to_string();
         let title = self.t("prefs.title");
         let l_theme = self.t("prefs.theme");
         let l_theme_sys = self.t("prefs.theme_system");
@@ -2341,6 +2409,7 @@ impl RustyScpApp {
         let l_confirm = self.t("prefs.confirm_delete");
         let l_logfile = self.t("prefs.log_file");
         let l_browse = self.t("site_dialog.browse");
+        let l_autorefresh = self.t("prefs.auto_refresh");
         let l_interface = self.t("prefs.interface");
         let l_commander = self.t("prefs.commander");
         let l_ok = self.t("common.ok");
@@ -2369,6 +2438,15 @@ impl RustyScpApp {
                 ui.add_space(6.0);
                 ui.label(l_commander);
                 ui.checkbox(&mut confirm_delete, l_confirm);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(l_autorefresh);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut auto_refresh)
+                            .desired_width(50.0),
+                    );
+                    ui.small(self.t("prefs.auto_refresh_hint"));
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(l_logfile);
@@ -2400,6 +2478,8 @@ impl RustyScpApp {
             self.pref_show_hidden = show_hidden;
             self.pref_confirm_delete = confirm_delete;
             self.log_file = log_file;
+            self.auto_refresh_secs = auto_refresh.trim().parse().unwrap_or(0);
+            i18n::save_pref("AutoRefreshSecs", &self.auto_refresh_secs.to_string());
             i18n::save_pref("Theme", theme.name());
             i18n::save_pref("ShowHidden", if show_hidden { "1" } else { "0" });
             i18n::save_pref("ConfirmDelete", if confirm_delete { "1" } else { "0" });
