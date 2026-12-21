@@ -65,6 +65,8 @@ struct Session {
     remote_tree: HashMap<String, TreeNode>,
     /// Monotonic id for tree listing requests.
     next_tree_req: u64,
+    /// Directory to cd into right after connecting (CLI URL path).
+    pending_cd: Option<String>,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -91,6 +93,7 @@ impl Session {
             tunnels: Vec::new(),
             remote_tree: HashMap::new(),
             next_tree_req: 1,
+            pending_cd: None,
             local_items,
             remote_items: Vec::new(),
             last_remote_stat: None,
@@ -430,6 +433,77 @@ fn site_color(name: &str) -> Option<egui::Color32> {
     Some(c)
 }
 
+/// Parsed `protocol://[user[:pass]@]host[:port]/path` session URL
+/// (WinSCP accepts the same format on its command line).
+struct SessionUrl {
+    proto: Protocol,
+    user: String,
+    password: Option<String>,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_session_url(url: &str) -> Option<SessionUrl> {
+    let (scheme, rest) = url.split_once("://")?;
+    let proto = match scheme.to_ascii_lowercase().as_str() {
+        "sftp" => Protocol::Sftp,
+        "scp" => Protocol::Scp,
+        "ftp" => Protocol::Ftp,
+        "ftps" => Protocol::Ftps,
+        "http" => Protocol::Webdav,
+        "https" => Protocol::Webdavs,
+        _ => return None,
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], format!("/{}", &rest[i + 1..])),
+        None => (rest, String::new()),
+    };
+    let (creds, hostport) = match authority.rsplit_once('@') {
+        Some((c, h)) => (Some(c), h),
+        None => (None, authority),
+    };
+    let (user, password) = match creds {
+        Some(c) => match c.split_once(':') {
+            Some((u, p)) => (u.to_string(), Some(p.to_string())),
+            None => (c.to_string(), None),
+        },
+        None => (String::new(), None),
+    };
+    // Split host:port — IPv6 literals keep their brackets.
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        match h.split_once(']') {
+            Some((h6, tail)) => {
+                let port = tail
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or_else(|| proto.default_port());
+                (format!("[{h6}]"), port)
+            }
+            None => (hostport.to_string(), proto.default_port()),
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse().unwrap_or_else(|_| proto.default_port()),
+            ),
+            None => (hostport.to_string(), proto.default_port()),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(SessionUrl {
+        proto,
+        user,
+        password,
+        host,
+        port,
+        path,
+    })
+}
+
 fn drive_letters() -> Vec<(String, PathBuf)> {
     #[cfg(windows)]
     {
@@ -512,6 +586,11 @@ struct RustyScpApp {
     /// Seconds between remote directory refreshes (0 = off).
     auto_refresh_secs: u64,
     last_auto_refresh: std::time::Instant,
+    /// Session URL passed on the command line (winscp:// style),
+    /// consumed on the first frame.
+    cli_url: Option<String>,
+    /// Remote path from a CLI session URL, applied on connect.
+    cli_remote_path: Option<String>,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -885,6 +964,8 @@ impl RustyScpApp {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
             last_auto_refresh: std::time::Instant::now(),
+            cli_url: std::env::args().nth(1),
+            cli_remote_path: None,
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -936,6 +1017,9 @@ impl RustyScpApp {
                             s.remote_path = cwd;
                             s.remote_items.clear();
                             s.pending_hostkey = None;
+                            if let Some(cd) = s.pending_cd.take() {
+                                s.remote_path = cd;
+                            }
                         }
                         self.log(self.tf("log.connected", &[("proto", &proto), ("name", &name)]));
                         let p = self.sessions[i].remote_path.clone();
@@ -1144,6 +1228,9 @@ impl RustyScpApp {
 impl eframe::App for RustyScpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().set_theme(self.pref_theme);
+        if let Some(url) = self.cli_url.take() {
+            self.open_cli_url(&url);
+        }
         self.poll_remote_events();
         // "Keep remote directory up to date": periodic re-listing.
         if self.auto_refresh_secs > 0
@@ -2084,6 +2171,31 @@ impl RustyScpApp {
         }
     }
 
+    /// Handles a session URL from the command line: prefills and opens
+    /// the session dialog (WinSCP `winscp.exe protocol://user@host/`).
+    fn open_cli_url(&mut self, url: &str) {
+        let Some(u) = parse_session_url(url) else {
+            self.log(self.tf("log.cli_url_invalid", &[("url", url)]));
+            return;
+        };
+        self.proto_sel = u.proto;
+        self.host_input = u.host.clone();
+        self.user_input = u.user.clone();
+        self.pass_input = u.password.clone().unwrap_or_default();
+        self.port_input = u.port.to_string();
+        self.auth_kind = AuthKind::Password;
+        self.session_name_input = if u.user.is_empty() {
+            u.host.clone()
+        } else {
+            format!("{}@{}", u.user, u.host)
+        };
+        self.open_session_dialog = true;
+        self.log(self.tf("log.cli_url_opened", &[("url", url)]));
+        // The path component is applied after connect via remote_path;
+        // stash it in the dialog by storing on the app for the OK path.
+        self.cli_remote_path = if u.path.is_empty() { None } else { Some(u.path) };
+    }
+
     /// Ctrl+C: copy the selection of the focused pane to the clipboard.
     fn clipboard_copy(&mut self, active: usize) {
         match self.pane_focus {
@@ -2945,6 +3057,7 @@ impl RustyScpApp {
                                 };
                                 let mut s = Session::new(&name);
                                 s.remote_path = "/".to_string();
+                                s.pending_cd = self.cli_remote_path.take();
                                 if self.site_pick < self.sites.len() {
                                     s.tab_color = site_color(&self.sites[self.site_pick].color);
                                 }
@@ -2969,11 +3082,13 @@ impl RustyScpApp {
                         }
                         if ui.button(self.t("common.cancel")).clicked() {
                             self.open_session_dialog = false;
+                            self.cli_remote_path = None;
                         }
                     });
                 });
             if !open {
                 self.open_session_dialog = false;
+                self.cli_remote_path = None;
             }
         }
 
