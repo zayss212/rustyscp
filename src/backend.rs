@@ -85,8 +85,8 @@ pub enum RemoteCmd {
     Chmod { path: String, mode: u32 },
     /// Read attributes of a remote path (properties dialog).
     Stat(String),
-    /// Recursive name search under `path` (find dialog).
-    Find { path: String, mask: String },
+    /// Recursive name search under `path` (find dialog / synchronize).
+    Find { path: String, mask: String, tag: u32 },
     Download {
         remote: String,
         local: PathBuf,
@@ -95,6 +95,12 @@ pub enum RemoteCmd {
     Upload {
         local: PathBuf,
         remote_dir: String,
+        resume: bool,
+    },
+    /// Upload to an exact remote path (used by synchronize).
+    UploadTo {
+        local: PathBuf,
+        remote: String,
         resume: bool,
     },
     /// Runs a command on the remote shell (SSH only).
@@ -125,7 +131,7 @@ pub enum RemoteEvent {
     /// Attributes of a remote path (RemoteEvent::Stat reply).
     Stat { path: String, result: Result<RemoteEntry, String> },
     /// Recursive find finished; `name` fields are root-relative paths.
-    FindDone { mask: String, entries: Vec<RemoteEntry> },
+    FindDone { tag: u32, entries: Vec<RemoteEntry> },
     /// Chunk of remote command output (stdout when `stderr` is false).
     ExecOut { text: String, stderr: bool },
     /// Remote command finished with its exit code (negative on signal/none).
@@ -331,23 +337,23 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                 let result = with_conn(&mut conn, |c| remote_stat(c, &path));
                 let _ = evt_tx.send(RemoteEvent::Stat { path, result });
             }
-            RemoteCmd::Find { path, mask } => {
+            RemoteCmd::Find { path, mask, tag } => {
                 match conn.as_mut() {
                     Some(Conn::Sftp(s)) => {
                         let sftp = Arc::clone(&s.sftp);
                         let evt = evt_tx.clone();
                         s.rt.spawn(async move {
                             let entries = sftp_find(&sftp, &path, &mask).await;
-                            let _ = evt.send(RemoteEvent::FindDone { mask, entries });
+                            let _ = evt.send(RemoteEvent::FindDone { tag, entries });
                         });
                     }
                     Some(Conn::Ftp(f)) => {
                         let entries = ftp_find(f, &path, &mask).unwrap_or_default();
-                        let _ = evt_tx.send(RemoteEvent::FindDone { mask, entries });
+                        let _ = evt_tx.send(RemoteEvent::FindDone { tag, entries });
                     }
                     None => {
                         let _ = evt_tx.send(RemoteEvent::FindDone {
-                            mask,
+                            tag,
                             entries: Vec::new(),
                         });
                     }
@@ -427,6 +433,49 @@ fn worker(cmd_rx: Receiver<RemoteCmd>, evt_tx: Sender<RemoteEvent>, hostkey_rx: 
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "file".into());
                 let remote = join_remote(&remote_dir, &name);
+                match &conn {
+                    Some(Conn::Sftp(s)) => {
+                        let sftp = Arc::clone(&s.sftp);
+                        let evt = evt_tx.clone();
+                        s.rt.spawn(async move {
+                            let r = sftp_upload(&sftp, &local, &remote, &name, &evt, resume).await;
+                            let _ = evt.send(RemoteEvent::TransferDone {
+                                name,
+                                result: r,
+                            });
+                        });
+                    }
+                    Some(Conn::Ftp(_)) => {
+                        if let Some(params) = &ftp_params {
+                            let params = clone_connect_params(params);
+                            let evt = evt_tx.clone();
+                            thread::spawn(move || {
+                                let r = ftp_transfer_thread(&params, FtpTransfer::Upload {
+                                    local,
+                                    remote,
+                                    name: name.clone(),
+                                    resume,
+                                }, evt.clone());
+                                let _ = evt.send(RemoteEvent::TransferDone {
+                                    name,
+                                    result: r,
+                                });
+                            });
+                        }
+                    }
+                    None => {
+                        let _ = evt_tx.send(RemoteEvent::TransferDone {
+                            name,
+                            result: Err("Not connected".into()),
+                        });
+                    }
+                }
+            }
+            RemoteCmd::UploadTo { local, remote, resume } => {
+                let name = PathBuf::from(&remote)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| remote.clone());
                 match &conn {
                     Some(Conn::Sftp(s)) => {
                         let sftp = Arc::clone(&s.sftp);

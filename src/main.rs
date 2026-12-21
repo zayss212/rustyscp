@@ -287,6 +287,33 @@ struct RustyScpApp {
     confirm_delete: Option<ConfirmDelete>,
     /// Remote path currently being STATted for the properties dialog.
     props_pending: Option<String>,
+    // Synchronize dialog
+    sync_open: bool,
+    sync_local_dir: String,
+    sync_remote_dir: String,
+    sync_comparing: bool,
+    sync_local_entries: Vec<backend::RemoteEntry>,
+    sync_remote_entries: Option<Vec<backend::RemoteEntry>>,
+    sync_diffs: Vec<SyncDiff>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncDir {
+    Upload,
+    Download,
+    Identical,
+}
+
+struct SyncDiff {
+    /// Path relative to the synchronized root ('/'-separated).
+    rel: String,
+    is_dir: bool,
+    size_local: u64,
+    size_remote: u64,
+    time_local: Option<u64>,
+    time_remote: Option<u64>,
+    direction: SyncDir,
+    selected: bool,
 }
 
 struct PropsDialog {
@@ -467,6 +494,13 @@ impl RustyScpApp {
             remote_console_lines: Vec::new(),
             confirm_delete: None,
             props_pending: None,
+            sync_open: false,
+            sync_local_dir: String::new(),
+            sync_remote_dir: String::new(),
+            sync_comparing: false,
+            sync_local_entries: Vec::new(),
+            sync_remote_entries: None,
+            sync_diffs: Vec::new(),
         }
     }
 
@@ -576,12 +610,18 @@ impl RustyScpApp {
                             .push(self.tf("console.exec_done", &[("code", &code.to_string())]));
                         self.log(self.tf("console.exec_done", &[("code", &code.to_string())]));
                     }
-                    RemoteEvent::FindDone { entries, .. } => {
-                        for e in entries {
-                            self.find_results.push(e.name);
+                    RemoteEvent::FindDone { tag, entries } => {
+                        if tag == 1 {
+                            // Synchronize comparison result.
+                            self.sync_remote_entries = Some(entries);
+                            self.compute_sync_diffs();
+                        } else {
+                            for e in entries {
+                                self.find_results.push(e.name);
+                            }
+                            self.find_results.sort();
+                            self.find_results.dedup();
                         }
-                        self.find_results.sort();
-                        self.find_results.dedup();
                     }
                     RemoteEvent::Closed => {
                         self.sessions[i].disconnect_remote();
@@ -684,6 +724,10 @@ impl RustyScpApp {
                         .checkbox(&mut self.remote_console_open, rc_label)
                         .clicked()
                     {
+                        ui.close();
+                    }
+                    if ui.button(&self.t("commands_menu.synchronize")).clicked() {
+                        self.open_sync_dialog();
                         ui.close();
                     }
                     ui.separator();
@@ -889,10 +933,10 @@ impl RustyScpApp {
             ui.separator();
             ui.label(self.t("pane.sync_label"));
             if ui.button(&self.t("pane.sync_to_remote")).clicked() {
-                self.log(self.t("log.sync_l2r"));
+                self.open_sync_dialog();
             }
             if ui.button(&self.t("pane.sync_to_local")).clicked() {
-                self.log(self.t("log.sync_r2l"));
+                self.open_sync_dialog();
             }
         });
     }
@@ -1611,6 +1655,7 @@ impl RustyScpApp {
         self.props_dialog_ui(ctx);
         self.confirm_delete_ui(ctx);
         self.find_dialog_ui(ctx);
+        self.sync_dialog_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").
@@ -2259,7 +2304,7 @@ impl RustyScpApp {
         if self.sessions[active].remote_connected() {
             let remote_root = self.sessions[active].remote_path.clone();
             self.sessions[active]
-                .remote_send(RemoteCmd::Find { path: remote_root, mask });
+                .remote_send(RemoteCmd::Find { path: remote_root, mask, tag: 0 });
         }
         self.find_results.sort();
         self.find_searching = false;
@@ -2347,6 +2392,281 @@ impl RustyScpApp {
             self.execute_confirm_delete();
         } else if cancelled {
             self.confirm_delete = None;
+        }
+    }
+
+    // ----- Synchronize -----
+    fn open_sync_dialog(&mut self) {
+        let active = self.active;
+        if self.sync_local_dir.is_empty() {
+            self.sync_local_dir = self.sessions[active].local_path.display().to_string();
+        }
+        if self.sync_remote_dir.is_empty() && self.sessions[active].remote_connected() {
+            self.sync_remote_dir = self.sessions[active].remote_path.clone();
+        }
+        self.sync_open = true;
+    }
+
+    /// Recursive local tree walk, entries carry root-relative '/' paths.
+    fn walk_local_tree(root: &Path) -> Vec<backend::RemoteEntry> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let meta = e.metadata().ok();
+                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                out.push(backend::RemoteEntry {
+                    name: rel,
+                    is_dir,
+                    size: if is_dir { 0 } else { size },
+                    modified: mtime,
+                    permissions: None,
+                });
+                if is_dir {
+                    stack.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn run_sync_compare(&mut self) {
+        let active = self.active;
+        if !self.sessions[active].remote_connected() {
+            self.log(self.t("sync.not_connected"));
+            return;
+        }
+        self.sync_comparing = true;
+        self.sync_diffs.clear();
+        self.sync_remote_entries = None;
+        let local_root = PathBuf::from(self.sync_local_dir.trim());
+        self.sync_local_entries = Self::walk_local_tree(&local_root);
+        let remote_root = self.sync_remote_dir.trim().to_string();
+        self.sessions[active].remote_send(RemoteCmd::Find {
+            path: remote_root,
+            mask: "*".to_string(),
+            tag: 1,
+        });
+    }
+
+    /// Called when the remote tree (tag 1) arrives: build the diff list.
+    fn compute_sync_diffs(&mut self) {
+        self.sync_comparing = false;
+        let Some(remote) = self.sync_remote_entries.take() else { return };
+        let local = std::mem::take(&mut self.sync_local_entries);
+        use std::collections::BTreeMap;
+        let lmap: BTreeMap<&str, &backend::RemoteEntry> =
+            local.iter().map(|e| (e.name.as_str(), e)).collect();
+        let rmap: BTreeMap<&str, &backend::RemoteEntry> =
+            remote.iter().map(|e| (e.name.as_str(), e)).collect();
+        let mut keys: Vec<&str> = lmap.keys().chain(rmap.keys()).copied().collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let l = lmap.get(key).copied();
+            let r = rmap.get(key).copied();
+            let (direction, is_dir, sl, sr, tl, tr_) = match (l, r) {
+                (Some(a), Some(b)) => {
+                    let identical = a.is_dir == b.is_dir
+                        && (a.is_dir
+                            || (a.size == b.size
+                                && match (a.modified, b.modified) {
+                                    (Some(x), Some(y)) => x.abs_diff(y) <= 2,
+                                    _ => a.size == b.size,
+                                }));
+                    let dir = if identical {
+                        SyncDir::Identical
+                    } else {
+                        // Newer wins; unknown remote time -> upload.
+                        match (a.modified, b.modified) {
+                            (Some(lt), Some(rt)) if rt > lt => SyncDir::Download,
+                            _ => SyncDir::Upload,
+                        }
+                    };
+                    (dir, a.is_dir, a.size, b.size, a.modified, b.modified)
+                }
+                (Some(a), None) => (SyncDir::Upload, a.is_dir, a.size, 0, a.modified, None),
+                (None, Some(b)) => (SyncDir::Download, b.is_dir, 0, b.size, None, b.modified),
+                (None, None) => continue,
+            };
+            self.sync_diffs.push(SyncDiff {
+                rel: key.to_string(),
+                is_dir,
+                size_local: sl,
+                size_remote: sr,
+                time_local: tl,
+                time_remote: tr_,
+                direction,
+                selected: direction != SyncDir::Identical,
+            });
+        }
+        // Directories first so parents exist before children transfer.
+        self.sync_diffs.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.rel.cmp(&b.rel))
+        });
+    }
+
+    fn execute_sync(&mut self) {
+        let active = self.active;
+        if !self.sessions[active].remote_connected() {
+            return;
+        }
+        let local_root = PathBuf::from(self.sync_local_dir.trim());
+        let remote_root = self.sync_remote_dir.trim().to_string();
+        let mut remote_dirs: Vec<String> = Vec::new();
+        for d in &self.sync_diffs {
+            if !d.selected {
+                continue;
+            }
+            match d.direction {
+                SyncDir::Upload => {
+                    let remote = join_remote(&remote_root, &d.rel);
+                    if d.is_dir {
+                        self.sessions[active].remote_send(RemoteCmd::Mkdir(remote));
+                    } else {
+                        // Ensure the remote parent exists.
+                        let parent_rel = remote_parent(&d.rel);
+                        if parent_rel != "/" && parent_rel != d.rel {
+                            remote_dirs.push(join_remote(&remote_root, &parent_rel));
+                        }
+                        self.sessions[active].remote_send(RemoteCmd::UploadTo {
+                            local: local_root.join(d.rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                            remote,
+                            resume: true,
+                        });
+                    }
+                }
+                SyncDir::Download => {
+                    let local = local_root.join(d.rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if d.is_dir {
+                        let _ = std::fs::create_dir_all(&local);
+                    } else {
+                        if let Some(parent) = local.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        self.sessions[active].remote_send(RemoteCmd::Download {
+                            remote: join_remote(&remote_root, &d.rel),
+                            local,
+                            resume: true,
+                        });
+                    }
+                }
+                SyncDir::Identical => {}
+            }
+        }
+        remote_dirs.sort();
+        remote_dirs.dedup();
+        for dir in remote_dirs {
+            self.sessions[active].remote_send(RemoteCmd::Mkdir(dir));
+        }
+        self.log(self.tf("sync.started", &[("n", &self.sync_diffs.iter().filter(|d| d.selected).count().to_string())]));
+        self.sync_open = false;
+    }
+
+    fn sync_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.sync_open {
+            return;
+        }
+        let mut open = true;
+        let mut compare = false;
+        let mut sync_now = false;
+        let mut close_requested = false;
+        egui::Window::new(self.t("sync.title"))
+            .collapsible(false)
+            .resizable(true)
+            .default_size([720.0, 480.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(self.t("pane.local"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sync_local_dir)
+                            .desired_width(300.0),
+                    );
+                    if ui.button(self.t("site_dialog.browse")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.sync_local_dir = p.display().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(self.t("sync.remote_dir"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sync_remote_dir)
+                            .desired_width(300.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("sync.compare")).clicked() {
+                        compare = true;
+                    }
+                    ui.add_enabled_ui(
+                        !self.sync_diffs.is_empty(),
+                        |ui| {
+                            if ui.button(self.t("sync.synchronize")).clicked() {
+                                sync_now = true;
+                            }
+                        },
+                    );
+                    if ui.button(self.t("common.close")).clicked() {
+                        close_requested = true;
+                    }
+                });
+                ui.separator();
+                if self.sync_comparing {
+                    ui.label(self.t("sync.comparing"));
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("sync_grid").striped(true).show(ui, |ui| {
+                            ui.strong("");
+                            ui.strong(self.t("sync.col_direction"));
+                            ui.strong(self.t("sync.col_name"));
+                            ui.strong(self.t("sync.col_local"));
+                            ui.strong(self.t("sync.col_remote"));
+                            ui.end_row();
+                            for d in &mut self.sync_diffs {
+                                if d.direction == SyncDir::Identical {
+                                    continue;
+                                }
+                                let arrow = match d.direction {
+                                    SyncDir::Upload => "→",
+                                    SyncDir::Download => "←",
+                                    SyncDir::Identical => "=",
+                                };
+                                ui.checkbox(&mut d.selected, "");
+                                ui.label(arrow);
+                                ui.monospace(&d.rel);
+                                ui.small(format_size(d.size_local));
+                                ui.small(format_size(d.size_remote));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+            });
+        if !open || close_requested {
+            self.sync_open = false;
+        }
+        if compare {
+            self.run_sync_compare();
+        }
+        if sync_now {
+            self.execute_sync();
         }
     }
 
