@@ -67,6 +67,13 @@ struct Session {
     next_tree_req: u64,
     /// Directory to cd into right after connecting (CLI URL path).
     pending_cd: Option<String>,
+    /// Next scheduled liveness probe (RemoteCmd::Alive).
+    alive_next: std::time::Instant,
+    /// Auto-reconnect: resend Connect once `reconnect_at` is reached.
+    reconnect_pending: bool,
+    reconnect_at: Option<std::time::Instant>,
+    /// The in-flight connect was auto-triggered (retry on failure).
+    auto_reconnecting: bool,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -94,6 +101,10 @@ impl Session {
             remote_tree: HashMap::new(),
             next_tree_req: 1,
             pending_cd: None,
+            alive_next: std::time::Instant::now(),
+            reconnect_pending: false,
+            reconnect_at: None,
+            auto_reconnecting: false,
             local_items,
             remote_items: Vec::new(),
             last_remote_stat: None,
@@ -136,6 +147,9 @@ impl Session {
         self.conn_params = None;
         self.pending_hostkey = None;
         self.pending_ki = None;
+        self.reconnect_pending = false;
+        self.reconnect_at = None;
+        self.auto_reconnecting = false;
         self.tunnels.clear();
         self.remote_tree.clear();
     }
@@ -1058,6 +1072,9 @@ impl RustyScpApp {
                             s.remote_path = cwd;
                             s.remote_items.clear();
                             s.pending_hostkey = None;
+                            s.reconnect_pending = false;
+                            s.reconnect_at = None;
+                            s.auto_reconnecting = false;
                             if let Some(cd) = s.pending_cd.take() {
                                 s.remote_path = cd;
                             }
@@ -1068,8 +1085,40 @@ impl RustyScpApp {
                     }
                     RemoteEvent::ConnectFailed(err) => {
                         self.sessions[i].remote_loading = false;
-                        self.sessions[i].disconnect_remote();
-                        self.log(self.tf("log.conn_failed", &[("err", &err)]));
+                        if self.sessions[i].auto_reconnecting {
+                            // Auto-reconnect failed: retry with backoff.
+                            self.sessions[i].reconnect_pending = true;
+                            self.sessions[i].reconnect_at = Some(
+                                std::time::Instant::now()
+                                    + std::time::Duration::from_secs(15),
+                            );
+                            self.log(self.tf("log.reconnect_retry", &[("err", &err)]));
+                        } else {
+                            self.sessions[i].disconnect_remote();
+                            self.log(self.tf("log.conn_failed", &[("err", &err)]));
+                        }
+                    }
+                    RemoteEvent::Alive(alive) => {
+                        if !alive
+                            && self.sessions[i].conn_params.is_some()
+                            && !self.sessions[i].reconnect_pending
+                        {
+                            let name = self.sessions[i].name.clone();
+                            {
+                                let s = &mut self.sessions[i];
+                                s.connected = false;
+                                s.reconnect_pending = true;
+                                s.auto_reconnecting = true;
+                                s.reconnect_at = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(5),
+                                );
+                            }
+                            self.log(self.tf(
+                                "log.conn_lost_reconnecting",
+                                &[("name", &name)],
+                            ));
+                        }
                     }
                     RemoteEvent::ListDir { path, result } => {
                         self.sessions[i].remote_loading = false;
@@ -1309,6 +1358,33 @@ impl eframe::App for RustyScpApp {
         }
         self.poll_remote_events();
         self.poll_external_editors();
+        // Liveness probes + auto-reconnect for dropped sessions.
+        {
+            let now = std::time::Instant::now();
+            for i in 0..self.sessions.len() {
+                if self.sessions[i].remote_connected()
+                    && self.sessions[i].conn_params.is_some()
+                    && now >= self.sessions[i].alive_next
+                {
+                    self.sessions[i].alive_next = now + std::time::Duration::from_secs(10);
+                    self.sessions[i].remote_send(RemoteCmd::Alive);
+                }
+                if self.sessions[i].reconnect_pending
+                    && self.sessions[i]
+                        .reconnect_at
+                        .map(|t| now >= t)
+                        .unwrap_or(false)
+                {
+                    if let Some(p) = self.sessions[i].conn_params.clone() {
+                        self.sessions[i].reconnect_pending = false;
+                        self.sessions[i].reconnect_at = None;
+                        self.sessions[i].auto_reconnecting = true;
+                        self.sessions[i].remote_loading = true;
+                        self.sessions[i].remote_send(RemoteCmd::Connect(p));
+                    }
+                }
+            }
+        }
         // "Keep remote directory up to date": periodic re-listing.
         if self.auto_refresh_secs > 0
             && self.last_auto_refresh.elapsed()

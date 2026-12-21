@@ -183,6 +183,8 @@ pub enum RemoteCmd {
     TransferCtl { tid: u64, action: TransferAction },
     /// Runs a command on the remote shell (SSH only).
     Exec { command: String },
+    /// Liveness probe; answered with RemoteEvent::Alive.
+    Alive,
     Disconnect,
 }
 
@@ -250,6 +252,8 @@ pub enum RemoteEvent {
         /// (prompt text, echo allowed) pairs.
         prompts: Vec<(String, bool)>,
     },
+    /// Liveness probe reply (RemoteCmd::Alive).
+    Alive(bool),
     Log(String),
     Closed,
 }
@@ -500,10 +504,16 @@ fn worker(
         match cmd {
             RemoteCmd::Connect(params) => {
                 if conn.is_some() {
-                    let _ = evt_tx.send(RemoteEvent::ConnectFailed(
-                        "Already connected".into(),
-                    ));
-                    continue;
+                    // Allow a fresh Connect to replace a dead connection
+                    // (auto-reconnect); refuse only when still alive.
+                    if conn_alive(conn.as_mut().unwrap()) {
+                        let _ = evt_tx.send(RemoteEvent::ConnectFailed(
+                            "Already connected".into(),
+                        ));
+                        continue;
+                    }
+                    conn = None;
+                    tunnels.clear();
                 }
                 let is_ftp = matches!(params.protocol, Protocol::Ftp | Protocol::Ftps);
                 let is_dav = matches!(params.protocol, Protocol::Webdav | Protocol::Webdavs);
@@ -982,6 +992,10 @@ fn worker(
                     }
                 }
             }
+            RemoteCmd::Alive => {
+                let alive = conn.as_mut().map(conn_alive).unwrap_or(false);
+                let _ = evt_tx.send(RemoteEvent::Alive(alive));
+            }
             RemoteCmd::Disconnect => {
                 conn = None;
                 ftp_params = None;
@@ -1139,6 +1153,18 @@ impl<R: std::io::Read> std::io::Read for PaceReader<R> {
         let n = self.inner.read(buf)?;
         self.pace.add(n as u64);
         Ok(n)
+    }
+}
+
+/// Cheap liveness check used by RemoteCmd::Alive and to allow a
+/// reconnect to replace a dead connection.
+fn conn_alive(c: &mut Conn) -> bool {
+    match c {
+        Conn::Sftp(s) => !s.handle.is_closed(),
+        Conn::Scp(s) => !s.handle.is_closed(),
+        Conn::Ftp(f) => ftp_pwd(f).is_ok(),
+        // WebDAV has no persistent connection; requests fail on their own.
+        Conn::Dav(_) => true,
     }
 }
 
