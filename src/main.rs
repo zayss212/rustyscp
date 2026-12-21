@@ -367,6 +367,7 @@ struct RustyScpApp {
     proxy_port_input: String,
     proxy_user_input: String,
     proxy_pass_input: String,
+    agent_forward_input: bool,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -468,6 +469,7 @@ struct ConfirmDelete {
 enum AuthKind {
     Password,
     PrivateKey,
+    Agent,
 }
 
 struct ActiveTransfer {
@@ -586,6 +588,7 @@ impl SiteDialog {
             auth_kind: match site.auth {
                 site_manager::SiteAuth::Password => AuthKind::Password,
                 site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
+                site_manager::SiteAuth::Agent => AuthKind::Agent,
             },
             pass_input: site.password.clone().unwrap_or_default(),
             key_path_input: site.key_path.clone(),
@@ -612,6 +615,7 @@ impl SiteDialog {
             auth: match self.auth_kind {
                 AuthKind::Password => site_manager::SiteAuth::Password,
                 AuthKind::PrivateKey => site_manager::SiteAuth::PrivateKey,
+                AuthKind::Agent => site_manager::SiteAuth::Agent,
             },
             password: if self.pass_input.is_empty() { None } else { Some(self.pass_input.clone()) },
             key_path: self.key_path_input.trim().to_string(),
@@ -684,6 +688,7 @@ impl RustyScpApp {
             proxy_port_input: "1080".to_string(),
             proxy_user_input: String::new(),
             proxy_pass_input: String::new(),
+            agent_forward_input: false,
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -2077,6 +2082,7 @@ impl RustyScpApp {
                                             self.auth_kind = match site.auth {
                                                 site_manager::SiteAuth::Password => AuthKind::Password,
                                                 site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
+                                                site_manager::SiteAuth::Agent => AuthKind::Agent,
                                             };
                                             self.pass_input =
                                                 site.password.clone().unwrap_or_default();
@@ -2164,10 +2170,15 @@ impl RustyScpApp {
                         ui.end_row();
                         ui.label(self.t("session_dialog.auth"));
                         ui.horizontal(|ui| {
+                            let ssh_auth = matches!(self.proto_sel, Protocol::Sftp | Protocol::Scp);
                             for (kind, label) in [
                                 (AuthKind::Password, self.t("session_dialog.auth_password")),
                                 (AuthKind::PrivateKey, self.t("session_dialog.auth_private_key")),
+                                (AuthKind::Agent, self.t("session_dialog.auth_agent")),
                             ] {
+                                if !ssh_auth && kind == AuthKind::Agent {
+                                    continue;
+                                }
                                 if ui.selectable_label(self.auth_kind == kind, label).clicked() {
                                     self.auth_kind = kind;
                                 }
@@ -2194,8 +2205,14 @@ impl RustyScpApp {
                                         .password(true),
                                 );
                             }
+                            AuthKind::Agent => {}
                         }
                         ui.end_row();
+                        if matches!(self.proto_sel, Protocol::Sftp | Protocol::Scp) {
+                            let fwd_label = self.t("session_dialog.agent_forward");
+                            ui.checkbox(&mut self.agent_forward_input, fwd_label);
+                            ui.end_row();
+                        }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -2214,19 +2231,21 @@ impl RustyScpApp {
                                 } else {
                                     self.session_name_input.clone()
                                 };
-                                let auth = if self.proto_sel == Protocol::Sftp
-                                    && self.auth_kind == AuthKind::PrivateKey
-                                {
-                                    AuthMethod::PrivateKey {
+                                let ssh_auth = matches!(
+                                    self.proto_sel,
+                                    Protocol::Sftp | Protocol::Scp
+                                );
+                                let auth = match self.auth_kind {
+                                    AuthKind::PrivateKey if ssh_auth => AuthMethod::PrivateKey {
                                         path: self.key_path_input.trim().to_string(),
                                         passphrase: if self.key_pass_input.is_empty() {
                                             None
                                         } else {
                                             Some(self.key_pass_input.clone())
                                         },
-                                    }
-                                } else {
-                                    AuthMethod::Password(self.pass_input.clone())
+                                    },
+                                    AuthKind::Agent if ssh_auth => AuthMethod::Agent,
+                                    _ => AuthMethod::Password(self.pass_input.clone()),
                                 };
                                 let mut s = Session::new(&name);
                                 s.remote_path = "/".to_string();
@@ -2240,6 +2259,11 @@ impl RustyScpApp {
                                     user: self.user_input.clone(),
                                     auth,
                                     proxy: self.proxy_params(),
+                                    agent_forward: self.agent_forward_input
+                                        && matches!(
+                                            self.proto_sel,
+                                            Protocol::Sftp | Protocol::Scp
+                                        ),
                                 });
                                 self.sessions.push(s);
                                 self.active = self.sessions.len() - 1;
@@ -2426,6 +2450,7 @@ impl RustyScpApp {
         self.auth_kind = match site.auth {
             site_manager::SiteAuth::Password => AuthKind::Password,
             site_manager::SiteAuth::PrivateKey => AuthKind::PrivateKey,
+            site_manager::SiteAuth::Agent => AuthKind::Agent,
         };
         self.pass_input = site.password.clone().unwrap_or_default();
         self.key_path_input = site.key_path.clone();
@@ -2466,6 +2491,7 @@ impl RustyScpApp {
                     String::new(),
                     passphrase.clone().unwrap_or_default(),
                 ),
+                AuthMethod::Agent => ("agent", String::new(), String::new(), String::new()),
             };
             lines.push(format!(
                 "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -2523,16 +2549,16 @@ impl RustyScpApp {
                 _ => Protocol::Sftp,
             };
             let port: u16 = f[3].parse().unwrap_or_else(|_| proto.default_port());
-            let auth = if f[5] == "key" {
-                AuthMethod::PrivateKey {
+            let auth = match f[5] {
+                "key" => AuthMethod::PrivateKey {
                     path: f[6].to_string(),
                     passphrase: site_manager::keyring_get_account(&format!("workspacek:{i}")),
-                }
-            } else {
-                AuthMethod::Password(
+                },
+                "agent" => AuthMethod::Agent,
+                _ => AuthMethod::Password(
                     site_manager::keyring_get_account(&format!("workspace:{i}"))
                         .unwrap_or_default(),
-                )
+                ),
             };
             let mut s = Session::new(f[0]);
             s.local_path = PathBuf::from(f[8]);
@@ -2545,6 +2571,7 @@ impl RustyScpApp {
                 user: f[4].to_string(),
                 auth,
                 proxy: None,
+                agent_forward: false,
             });
             self.sessions.push(s);
             restored += 1;
@@ -2667,7 +2694,40 @@ impl RustyScpApp {
         match action {
             Some(SiteAction::Login(i)) => {
                 let site = self.sites[i].clone();
-                self.fill_session_from_site(&site);
+                // Direct connect when the site already has credentials
+                // stored; otherwise open the pre-filled login dialog.
+                let has_secret = match site.auth {
+                    site_manager::SiteAuth::Password => site
+                        .password
+                        .as_deref()
+                        .map(|p| !p.is_empty())
+                        .unwrap_or(false),
+                    site_manager::SiteAuth::PrivateKey => !site.key_path.is_empty(),
+                    site_manager::SiteAuth::Agent => true,
+                };
+                if has_secret {
+                    let params = site.to_params();
+                    let name = site.full_name();
+                    let local = site.local_dir.clone();
+                    let color = site.color.clone();
+                    let mut s = Session::new(&name);
+                    if !local.is_empty() {
+                        s.local_path = PathBuf::from(&local);
+                    }
+                    s.tab_color = site_color(&color);
+                    s.remote_path = "/".to_string();
+                    s.refresh_local();
+                    s.connect_remote(params);
+                    self.sessions.push(s);
+                    self.active = self.sessions.len() - 1;
+                    self.log(self.tf("log.session_opening", &[
+                        ("name", &name),
+                        ("host", &site.host),
+                        ("port", &site.port.to_string()),
+                    ]));
+                } else {
+                    self.fill_session_from_site(&site);
+                }
             }
             Some(SiteAction::New) => {
                 self.site_dialog = Some(SiteDialog::blank(&self.t("site_dialog.default_name")));
@@ -2772,10 +2832,15 @@ impl RustyScpApp {
                     ui.end_row();
                     ui.label(self.t("site_dialog.auth"));
                     ui.horizontal(|ui| {
+                        let ssh_auth = matches!(dlg.proto_sel, Protocol::Sftp | Protocol::Scp);
                         for (kind, label) in [
                             (AuthKind::Password, self.t("session_dialog.auth_password")),
                             (AuthKind::PrivateKey, self.t("session_dialog.auth_private_key")),
+                            (AuthKind::Agent, self.t("session_dialog.auth_agent")),
                         ] {
+                            if !ssh_auth && kind == AuthKind::Agent {
+                                continue;
+                            }
                             if ui.selectable_label(dlg.auth_kind == kind, label).clicked() {
                                 dlg.auth_kind = kind;
                             }
@@ -2808,6 +2873,7 @@ impl RustyScpApp {
                                 egui::TextEdit::singleline(&mut dlg.key_pass_input).password(true),
                             );
                         }
+                        AuthKind::Agent => {}
                     }
                     ui.end_row();
                     ui.label(self.t("site_dialog.local_dir"));

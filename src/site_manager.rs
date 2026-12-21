@@ -15,6 +15,8 @@ use std::path::PathBuf;
 pub enum SiteAuth {
     Password,
     PrivateKey,
+    /// Authenticate with a key held by the local SSH agent.
+    Agent,
 }
 
 #[derive(Clone, Debug)]
@@ -47,29 +49,6 @@ pub struct Site {
 }
 
 impl Site {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            folder: String::new(),
-            protocol: Protocol::Sftp,
-            host: String::new(),
-            port: Protocol::Sftp.default_port(),
-            user: String::new(),
-            auth: SiteAuth::Password,
-            password: None,
-            key_path: String::new(),
-            key_passphrase: None,
-            local_dir: String::new(),
-            description: String::new(),
-            color: String::new(),
-            proxy_kind: String::new(),
-            proxy_host: String::new(),
-            proxy_port: 1080,
-            proxy_user: String::new(),
-            proxy_password: None,
-        }
-    }
-
     /// Unique key used for keyring accounts and INI section names.
     pub fn key(&self) -> String {
         if self.folder.is_empty() {
@@ -94,6 +73,7 @@ impl Site {
                 path: self.key_path.clone(),
                 passphrase: self.key_passphrase.clone(),
             },
+            SiteAuth::Agent => AuthMethod::Agent,
         };
         ConnectParams {
             protocol: self.protocol,
@@ -102,6 +82,7 @@ impl Site {
             user: self.user.clone(),
             auth,
             proxy: self.proxy_params(),
+            agent_forward: false,
         }
     }
 
@@ -268,6 +249,7 @@ pub fn load_sites() -> Vec<Site> {
         let port = get("PortNumber").parse().unwrap_or_else(|_| protocol.default_port());
         let auth = match get("Auth").to_lowercase().as_str() {
             "key" | "privatekey" => SiteAuth::PrivateKey,
+            "agent" => SiteAuth::Agent,
             _ => SiteAuth::Password,
         };
         let password = keyring_get(&site_key)
@@ -321,6 +303,7 @@ pub fn save_sites(sites: &[Site]) {
         out.push_str(&format!("Auth={}\n", match site.auth {
             SiteAuth::Password => "password",
             SiteAuth::PrivateKey => "key",
+            SiteAuth::Agent => "agent",
         }));
         if let Some(pw) = &site.password {
             if site.auth == SiteAuth::Password {

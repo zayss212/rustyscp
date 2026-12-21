@@ -62,6 +62,8 @@ pub enum AuthMethod {
         path: String,
         passphrase: Option<String>,
     },
+    /// Authenticate with a key held by the local SSH agent.
+    Agent,
 }
 
 #[derive(Clone)]
@@ -73,6 +75,8 @@ pub struct ConnectParams {
     pub auth: AuthMethod,
     /// Optional proxy (SOCKS5 or HTTP CONNECT) for all TCP traffic.
     pub proxy: Option<ProxyParams>,
+    /// Request OpenSSH agent forwarding on SSH connections.
+    pub agent_forward: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -295,6 +299,26 @@ impl russh::client::Handler for ClientHandler {
             }
             _ => Ok(false),
         }
+    }
+
+    /// The server opened an agent-forwarding channel: accept it and
+    /// relay the byte stream to a fresh connection to the local agent.
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        tokio::spawn(async move {
+            let Ok(agent) = connect_ssh_agent().await else {
+                return;
+            };
+            let mut channel_stream = channel.into_stream();
+            let mut agent_stream = agent.into_inner();
+            let _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut agent_stream).await;
+        });
+        Ok(())
     }
 }
 
@@ -913,6 +937,7 @@ fn clone_connect_params(p: &ConnectParams) -> ConnectParams {
         user: p.user.clone(),
         auth: p.auth.clone(),
         proxy: p.proxy.clone(),
+        agent_forward: p.agent_forward,
     }
 }
 
@@ -1114,6 +1139,36 @@ fn connect_tcp(p: &ConnectParams) -> Result<TcpStream, String> {
 
 /// Opens an SSH session (connect + auth). When `want_sftp` is true an
 /// SFTP subsystem channel is also opened.
+/// Type-erased SSH agent client usable on every platform.
+type DynAgentClient = russh::keys::agent::client::AgentClient<
+    Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>,
+>;
+
+/// Connects to the platform SSH agent: OpenSSH agent named pipe or
+/// Pageant on Windows, SSH_AUTH_SOCK on Unix.
+#[cfg(windows)]
+async fn connect_ssh_agent() -> Result<DynAgentClient, String> {
+    if let Ok(c) =
+        russh::keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
+            .await
+    {
+        return Ok(c.dynamic());
+    }
+    russh::keys::agent::client::AgentClient::connect_pageant()
+        .await
+        .map(|c| c.dynamic())
+        .map_err(|e| format!("ssh-agent: {e}"))
+}
+
+/// Connects to the platform SSH agent via SSH_AUTH_SOCK.
+#[cfg(unix)]
+async fn connect_ssh_agent() -> Result<DynAgentClient, String> {
+    russh::keys::agent::client::AgentClient::connect_env()
+        .await
+        .map(|c| c.dynamic())
+        .map_err(|e| format!("ssh-agent: {e}"))
+}
+
 fn ssh_connect(
     p: &ConnectParams,
     hostkey_rx: Receiver<bool>,
@@ -1187,9 +1242,78 @@ fn ssh_connect(
                     .await
                     .map_err(|e| format!("pubkey auth: {e}"))?
             }
+            AuthMethod::Agent => {
+                let mut agent = connect_ssh_agent()
+                    .await
+                    .map_err(|e| format!("agent: {e}"))?;
+                let ids = agent
+                    .request_identities()
+                    .await
+                    .map_err(|e| format!("agent identities: {e}"))?;
+                if ids.is_empty() {
+                    return Err("SSH agent has no identities".to_string());
+                }
+                let mut authed = None;
+                for id in ids {
+                    let res = match id {
+                        russh::keys::agent::AgentIdentity::PublicKey { key, .. } => {
+                            let hash_alg = if key.algorithm().is_rsa() {
+                                session
+                                    .best_supported_rsa_hash()
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .flatten()
+                            } else {
+                                None
+                            };
+                            session
+                                .authenticate_publickey_with(
+                                    &p.user,
+                                    key,
+                                    hash_alg,
+                                    &mut agent,
+                                )
+                                .await
+                        }
+                        russh::keys::agent::AgentIdentity::Certificate {
+                            certificate,
+                            ..
+                        } => {
+                            session
+                                .authenticate_certificate_with(
+                                    &p.user,
+                                    certificate,
+                                    None,
+                                    &mut agent,
+                                )
+                                .await
+                        }
+                    };
+                    match res {
+                        Ok(r) if r.success() => {
+                            authed = Some(r);
+                            break;
+                        }
+                        _ => continue,
+                    }
+                }
+                match authed {
+                    Some(r) => r,
+                    None => return Err("agent auth failed".to_string()),
+                }
+            }
         };
         if !authed.success() {
             return Err("Authentication failed".to_string());
+        }
+
+        // OpenSSH agent forwarding: ask the server to accept forwarding
+        // channels, then ClientHandler relays them to the local agent.
+        if p.agent_forward {
+            let _ = session
+                .send_global_request("auth-agent-req@openssh.com", &[], true)
+                .await;
         }
 
         let mut sftp = None;
@@ -2180,7 +2304,7 @@ fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
     })?;
     let password = match &p.auth {
         AuthMethod::Password(pw) => pw.clone(),
-        AuthMethod::PrivateKey { .. } => String::new(),
+        AuthMethod::Agent | AuthMethod::PrivateKey { .. } => String::new(),
     };
     match p.protocol {
         Protocol::Ftps => {
@@ -3429,7 +3553,7 @@ fn dav_connect(p: &ConnectParams) -> Result<DavConn, String> {
     let base = format!("{scheme}://{hostname}{port}{base_path}");
     let password = match &p.auth {
         AuthMethod::Password(pw) => pw.clone(),
-        AuthMethod::PrivateKey { .. } => {
+        AuthMethod::PrivateKey { .. } | AuthMethod::Agent => {
             return Err("WebDAV only supports password authentication".into())
         }
     };
