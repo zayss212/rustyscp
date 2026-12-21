@@ -65,6 +65,23 @@ pub struct ConnectParams {
     pub port: u16,
     pub user: String,
     pub auth: AuthMethod,
+    /// Optional proxy (SOCKS5 or HTTP CONNECT) for all TCP traffic.
+    pub proxy: Option<ProxyParams>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProxyKind {
+    Socks5,
+    Http,
+}
+
+#[derive(Clone)]
+pub struct ProxyParams {
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub pass: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -805,6 +822,167 @@ fn clone_connect_params(p: &ConnectParams) -> ConnectParams {
         port: p.port,
         user: p.user.clone(),
         auth: p.auth.clone(),
+        proxy: p.proxy.clone(),
+    }
+}
+
+// ---------------- TCP connection (direct or via proxy) ----------------
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream};
+
+fn base64_encode(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn socks5_handshake(
+    s: &mut TcpStream,
+    proxy: &ProxyParams,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(), String> {
+    // Greeting: offer no-auth, plus user/pass when credentials exist.
+    let greeting: &[u8] = if proxy.user.is_some() {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
+    s.write_all(greeting).map_err(|e| format!("socks5 greeting: {e}"))?;
+    let mut resp = [0u8; 2];
+    s.read_exact(&mut resp).map_err(|e| format!("socks5 greeting: {e}"))?;
+    match resp[1] {
+        0x00 => {}
+        0x02 => {
+            let user = proxy.user.clone().unwrap_or_default();
+            let pass = proxy.pass.clone().unwrap_or_default();
+            let mut auth = vec![0x01, user.len() as u8];
+            auth.extend(user.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend(pass.as_bytes());
+            s.write_all(&auth).map_err(|e| format!("socks5 auth: {e}"))?;
+            let mut arep = [0u8; 2];
+            s.read_exact(&mut arep).map_err(|e| format!("socks5 auth: {e}"))?;
+            if arep[1] != 0x00 {
+                return Err("SOCKS5 proxy authentication failed".into());
+            }
+        }
+        _ => return Err("SOCKS5 proxy rejected auth methods".into()),
+    }
+    // CONNECT request to the real target.
+    let host = target_host.as_bytes();
+    let mut req = vec![0x05, 0x01, 0x00];
+    match target_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            req.push(0x01);
+            req.extend(ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            req.push(0x04);
+            req.extend(ip.octets());
+        }
+        Err(_) => {
+            req.push(0x03);
+            req.push(host.len() as u8);
+            req.extend(host);
+        }
+    }
+    req.extend(target_port.to_be_bytes());
+    s.write_all(&req).map_err(|e| format!("socks5 connect: {e}"))?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).map_err(|e| format!("socks5 reply: {e}"))?;
+    if head[1] != 0x00 {
+        return Err(format!("SOCKS5 connect failed (code {})", head[1]));
+    }
+    // Consume the bound-address field of the reply.
+    let skip = match head[3] {
+        0x01 => 4,
+        0x03 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).map_err(|e| e.to_string())?;
+            l[0] as usize
+        }
+        0x04 => 16,
+        _ => 0,
+    };
+    let mut buf = vec![0u8; skip + 2];
+    s.read_exact(&mut buf).map_err(|e| format!("socks5 reply: {e}"))?;
+    Ok(())
+}
+
+fn http_connect_handshake(
+    s: &mut TcpStream,
+    proxy: &ProxyParams,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(), String> {
+    let mut req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+    );
+    if let Some(user) = &proxy.user {
+        let pass = proxy.pass.clone().unwrap_or_default();
+        req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode(format!("{user}:{pass}").as_bytes())
+        ));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| format!("proxy CONNECT: {e}"))?;
+    // Read response headers (bounded).
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if buf.len() > 16384 {
+            return Err("proxy response too large".into());
+        }
+        let n = s.read(&mut chunk).map_err(|e| format!("proxy reply: {e}"))?;
+        if n == 0 {
+            return Err("proxy closed connection".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains(" 200") {
+        return Err(format!("proxy CONNECT refused: {status}"));
+    }
+    Ok(())
+}
+
+/// Opens a blocking TCP stream to the target, through the configured
+/// proxy when present. Timeouts are applied during the proxy handshake.
+fn connect_tcp(p: &ConnectParams) -> Result<TcpStream, String> {
+    match &p.proxy {
+        None => TcpStream::connect((p.host.as_str(), p.port))
+            .map_err(|e| format!("connect {}:{}: {e}", p.host, p.port)),
+        Some(px) => {
+            let mut s = TcpStream::connect((px.host.as_str(), px.port))
+                .map_err(|e| format!("proxy connect {}:{}: {e}", px.host, px.port))?;
+            s.set_read_timeout(Some(Duration::from_secs(30)))
+                .and_then(|_| s.set_write_timeout(Some(Duration::from_secs(30))))
+                .map_err(|e| format!("proxy timeout: {e}"))?;
+            match px.kind {
+                ProxyKind::Socks5 => {
+                    socks5_handshake(&mut s, px, &p.host, p.port)?
+                }
+                ProxyKind::Http => {
+                    http_connect_handshake(&mut s, px, &p.host, p.port)?
+                }
+            }
+            s.set_read_timeout(None)
+                .and_then(|_| s.set_write_timeout(None))
+                .map_err(|e| format!("proxy timeout: {e}"))?;
+            Ok(s)
+        }
     }
 }
 
@@ -830,13 +1008,18 @@ fn ssh_connect(
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
+    // TCP connect happens synchronously here (with proxy support);
+    // it is then handed to the async SSH handshake.
+    let tcp = connect_tcp(p)?;
+    tcp.set_nonblocking(true).map_err(|e| e.to_string())?;
     let (handle, sftp) = rt.block_on(async {
         let mut config = russh::client::Config::default();
         config.keepalive_interval = Some(Duration::from_secs(30));
         config.keepalive_max = 3;
         config.nodelay = true;
         let config = std::sync::Arc::new(config);
-        let addr = format!("{}:{}", p.host, p.port);
+        let stream = tokio::net::TcpStream::from_std(tcp)
+            .map_err(|e| format!("tcp stream: {e}"))?;
         let handler = ClientHandler {
             host: p.host.clone(),
             port: p.port,
@@ -846,7 +1029,7 @@ fn ssh_connect(
         // Whole handshake+auth bounded by a 30s timeout.
         let mut session = tokio::time::timeout(
             Duration::from_secs(30),
-            russh::client::connect(config, addr, handler),
+            russh::client::connect_stream(config, stream, handler),
         )
         .await
         .map_err(|_| "SSH connect timed out".to_string())?
@@ -1866,14 +2049,18 @@ async fn scp_upload(
 // ---------------- FTP / FTPS ----------------
 
 fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
-    let addr = format!("{}:{}", p.host, p.port);
+    // NOTE: only the control connection goes through the proxy; passive
+    // data connections still dial the address the server advertises.
+    let tcp = connect_tcp(p).map_err(|e| {
+        suppaftp::FtpError::ConnectionError(std::io::Error::new(std::io::ErrorKind::Other, e))
+    })?;
     let password = match &p.auth {
         AuthMethod::Password(pw) => pw.clone(),
         AuthMethod::PrivateKey { .. } => String::new(),
     };
     match p.protocol {
         Protocol::Ftps => {
-            let ftp = suppaftp::NativeTlsFtpStream::connect(addr)?;
+            let ftp = suppaftp::NativeTlsFtpStream::connect_with_stream(tcp)?;
             let connector = native_tls::TlsConnector::new()
                 .map_err(|e| suppaftp::FtpError::SecureError(e.to_string()))?;
             let mut ftp = ftp.into_secure(
@@ -1885,7 +2072,7 @@ fn ftp_connect(p: &ConnectParams) -> Result<FtpConn, suppaftp::FtpError> {
             Ok(FtpConn::Tls(ftp))
         }
         _ => {
-            let mut ftp = suppaftp::FtpStream::connect(addr)?;
+            let mut ftp = suppaftp::FtpStream::connect_with_stream(tcp)?;
             ftp.login(&p.user, &password)?;
             ftp.transfer_type(suppaftp::types::FileType::Binary)?;
             Ok(FtpConn::Plain(ftp))

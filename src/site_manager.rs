@@ -7,7 +7,7 @@
 // plaintext fallback when no keyring is available.
 // ============================================================
 
-use crate::backend::{AuthMethod, ConnectParams, Protocol};
+use crate::backend::{AuthMethod, ConnectParams, Protocol, ProxyKind, ProxyParams};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -36,6 +36,14 @@ pub struct Site {
     pub description: String,
     /// WinSCP-style colour name for the tab ("", "red", "green"...).
     pub color: String,
+    /// Proxy settings: kind is "" (none), "socks5" or "http".
+    pub proxy_kind: String,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+    pub proxy_user: String,
+    /// Resolved from the keyring like `password`; never written plainly
+    /// unless no keyring backend is available.
+    pub proxy_password: Option<String>,
 }
 
 impl Site {
@@ -54,6 +62,11 @@ impl Site {
             local_dir: String::new(),
             description: String::new(),
             color: String::new(),
+            proxy_kind: String::new(),
+            proxy_host: String::new(),
+            proxy_port: 1080,
+            proxy_user: String::new(),
+            proxy_password: None,
         }
     }
 
@@ -88,7 +101,31 @@ impl Site {
             port: self.port,
             user: self.user.clone(),
             auth,
+            proxy: self.proxy_params(),
         }
+    }
+
+    /// Builds the proxy params when a proxy kind is configured.
+    pub fn proxy_params(&self) -> Option<ProxyParams> {
+        let kind = match self.proxy_kind.as_str() {
+            "socks5" => ProxyKind::Socks5,
+            "http" => ProxyKind::Http,
+            _ => return None,
+        };
+        if self.proxy_host.is_empty() {
+            return None;
+        }
+        Some(ProxyParams {
+            kind,
+            host: self.proxy_host.clone(),
+            port: if self.proxy_port == 0 { 1080 } else { self.proxy_port },
+            user: if self.proxy_user.is_empty() {
+                None
+            } else {
+                Some(self.proxy_user.clone())
+            },
+            pass: self.proxy_password.clone(),
+        })
     }
 }
 
@@ -119,23 +156,48 @@ fn keyring_account(site_key: &str) -> String {
     format!("site:{site_key}")
 }
 
-fn keyring_get(site_key: &str) -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, &keyring_account(site_key))
+fn keyring_account_proxy(site_key: &str) -> String {
+    format!("siteproxy:{site_key}")
+}
+
+fn keyring_get_account(service_account: &str) -> Option<String> {
+    keyring::Entry::new(KEYRING_SERVICE, service_account)
         .ok()
         .and_then(|e| e.get_password().ok())
         .filter(|p| !p.is_empty())
 }
 
-fn keyring_set(site_key: &str, password: &str) -> bool {
-    keyring::Entry::new(KEYRING_SERVICE, &keyring_account(site_key))
+fn keyring_get(site_key: &str) -> Option<String> {
+    keyring_get_account(&keyring_account(site_key))
+}
+
+fn keyring_get_proxy(site_key: &str) -> Option<String> {
+    keyring_get_account(&keyring_account_proxy(site_key))
+}
+
+fn keyring_set_account(service_account: &str, password: &str) -> bool {
+    keyring::Entry::new(KEYRING_SERVICE, service_account)
         .and_then(|e| e.set_password(password))
         .is_ok()
 }
 
-fn keyring_delete(site_key: &str) {
-    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, &keyring_account(site_key)) {
+fn keyring_set(site_key: &str, password: &str) -> bool {
+    keyring_set_account(&keyring_account(site_key), password)
+}
+
+fn keyring_set_proxy(site_key: &str, password: &str) -> bool {
+    keyring_set_account(&keyring_account_proxy(site_key), password)
+}
+
+fn keyring_delete_account(service_account: &str) {
+    if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, service_account) {
         let _ = e.delete_credential();
     }
+}
+
+fn keyring_delete(site_key: &str) {
+    keyring_delete_account(&keyring_account(site_key));
+    keyring_delete_account(&keyring_account_proxy(site_key));
 }
 
 // ---------------- INI (de)serialisation ----------------
@@ -207,6 +269,13 @@ pub fn load_sites() -> Vec<Site> {
         };
         let password = keyring_get(&site_key)
             .or_else(|| kv.get("Password").map(|p| ini_unescape(p)).filter(|p| !p.is_empty()));
+        let proxy_kind = match get("ProxyKind").as_str() {
+            "socks5" | "http" => get("ProxyKind"),
+            _ => String::new(),
+        };
+        let proxy_port = get("ProxyPort").parse().unwrap_or(1080);
+        let proxy_password = keyring_get_proxy(&site_key)
+            .or_else(|| kv.get("ProxyPassword").map(|p| ini_unescape(p)).filter(|p| !p.is_empty()));
         sites.push(Site {
             name,
             folder,
@@ -221,6 +290,11 @@ pub fn load_sites() -> Vec<Site> {
             local_dir: get("LocalDirectory"),
             description: get("Description"),
             color: get("Color"),
+            proxy_kind,
+            proxy_host: get("ProxyHost"),
+            proxy_port,
+            proxy_user: get("ProxyUser"),
+            proxy_password,
         });
     }
     sites.sort_by(|a, b| a.full_name().cmp(&b.full_name()));
@@ -267,6 +341,19 @@ pub fn save_sites(sites: &[Site]) {
         }
         if !site.color.is_empty() {
             out.push_str(&format!("Color={}\n", ini_escape(&site.color)));
+        }
+        if !site.proxy_kind.is_empty() && !site.proxy_host.is_empty() {
+            out.push_str(&format!("ProxyKind={}\n", site.proxy_kind));
+            out.push_str(&format!("ProxyHost={}\n", ini_escape(&site.proxy_host)));
+            out.push_str(&format!("ProxyPort={}\n", site.proxy_port));
+            if !site.proxy_user.is_empty() {
+                out.push_str(&format!("ProxyUser={}\n", ini_escape(&site.proxy_user)));
+            }
+            if let Some(pp) = &site.proxy_password {
+                if !keyring_set_proxy(&site.key(), pp) {
+                    out.push_str(&format!("ProxyPassword={}\n", ini_escape(pp)));
+                }
+            }
         }
     }
     let _ = std::fs::write(&path, out);
@@ -321,6 +408,19 @@ pub fn import_winscp_ini(path: &std::path::Path) -> Result<Vec<Site>, String> {
             local_dir: String::new(),
             description: get("Description"),
             color: String::new(),
+            // WinSCP ProxyMethod: 1=SOCKS4, 2=SOCKS5, 3=HTTP, 4=HTTPS.
+            proxy_kind: match get("ProxyMethod").parse::<u32>().unwrap_or(0) {
+                2 => "socks5".to_string(),
+                3 => "http".to_string(),
+                _ => String::new(),
+            },
+            proxy_host: get("ProxyHostName"),
+            proxy_port: get("ProxyPortNumber").parse().unwrap_or(1080),
+            proxy_user: get("ProxyUserName"),
+            proxy_password: kv
+                .get("ProxyPassword")
+                .map(|p| ini_unescape(p))
+                .filter(|p| !p.is_empty()),
         });
     }
     Ok(sites)

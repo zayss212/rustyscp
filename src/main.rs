@@ -3,9 +3,8 @@ mod i18n;
 mod site_manager;
 
 use backend::{
-    AuthMethod, ConnectParams, HostKeyQuery, Protocol, RemoteCmd, RemoteEntry, RemoteEvent,
-    wildcard_match,
-    RemoteHandle,
+    AuthMethod, ConnectParams, HostKeyQuery, Protocol, ProxyKind, ProxyParams, RemoteCmd,
+    RemoteEntry, RemoteEvent, RemoteHandle, wildcard_match,
 };
 use eframe::egui;
 use i18n::{Lang, tr, trf};
@@ -282,6 +281,11 @@ struct RustyScpApp {
     auth_kind: AuthKind,
     key_path_input: String,
     key_pass_input: String,
+    proxy_sel: usize,
+    proxy_host_input: String,
+    proxy_port_input: String,
+    proxy_user_input: String,
+    proxy_pass_input: String,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -435,6 +439,11 @@ struct SiteDialog {
     local_dir_input: String,
     desc_input: String,
     color_input: String,
+    proxy_kind: String,
+    proxy_host_input: String,
+    proxy_port_input: String,
+    proxy_user_input: String,
+    proxy_pass_input: String,
 }
 
 impl SiteDialog {
@@ -454,6 +463,11 @@ impl SiteDialog {
             local_dir_input: String::new(),
             desc_input: String::new(),
             color_input: String::new(),
+            proxy_kind: String::new(),
+            proxy_host_input: String::new(),
+            proxy_port_input: "1080".to_string(),
+            proxy_user_input: String::new(),
+            proxy_pass_input: String::new(),
         }
     }
 
@@ -476,6 +490,11 @@ impl SiteDialog {
             local_dir_input: site.local_dir.clone(),
             desc_input: site.description.clone(),
             color_input: site.color.clone(),
+            proxy_kind: site.proxy_kind.clone(),
+            proxy_host_input: site.proxy_host.clone(),
+            proxy_port_input: site.proxy_port.to_string(),
+            proxy_user_input: site.proxy_user.clone(),
+            proxy_pass_input: site.proxy_password.clone().unwrap_or_default(),
         }
     }
 
@@ -497,6 +516,19 @@ impl SiteDialog {
             local_dir: self.local_dir_input.trim().to_string(),
             description: self.desc_input.trim().to_string(),
             color: self.color_input.trim().to_string(),
+            proxy_kind: self.proxy_kind.clone(),
+            proxy_host: self.proxy_host_input.trim().to_string(),
+            proxy_port: self
+                .proxy_port_input
+                .trim()
+                .parse()
+                .unwrap_or(1080),
+            proxy_user: self.proxy_user_input.trim().to_string(),
+            proxy_password: if self.proxy_pass_input.is_empty() {
+                None
+            } else {
+                Some(self.proxy_pass_input.clone())
+            },
         }
     }
 }
@@ -543,6 +575,11 @@ impl RustyScpApp {
             auth_kind: AuthKind::Password,
             key_path_input: String::new(),
             key_pass_input: String::new(),
+            proxy_sel: 0,
+            proxy_host_input: String::new(),
+            proxy_port_input: "1080".to_string(),
+            proxy_user_input: String::new(),
+            proxy_pass_input: String::new(),
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -1822,6 +1859,16 @@ impl RustyScpApp {
                                             self.key_path_input = site.key_path.clone();
                                             self.key_pass_input =
                                                 site.key_passphrase.clone().unwrap_or_default();
+                                            self.proxy_sel = match site.proxy_kind.as_str() {
+                                                "socks5" => 1,
+                                                "http" => 2,
+                                                _ => 0,
+                                            };
+                                            self.proxy_host_input = site.proxy_host.clone();
+                                            self.proxy_port_input = site.proxy_port.to_string();
+                                            self.proxy_user_input = site.proxy_user.clone();
+                                            self.proxy_pass_input =
+                                                site.proxy_password.clone().unwrap_or_default();
                                         }
                                     }
                                 });
@@ -1849,6 +1896,43 @@ impl RustyScpApp {
                         ui.label(self.t("session_dialog.port"));
                         ui.text_edit_singleline(&mut self.port_input);
                         ui.end_row();
+                        ui.label(self.t("session_dialog.proxy"));
+                        ui.horizontal(|ui| {
+                            for (i, label) in [
+                                (0usize, self.t("session_dialog.proxy_none")),
+                                (1, "SOCKS5".to_string()),
+                                (2, "HTTP".to_string()),
+                            ] {
+                                if ui.selectable_label(self.proxy_sel == i, label).clicked() {
+                                    self.proxy_sel = i;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        if self.proxy_sel > 0 {
+                            ui.label(self.t("session_dialog.proxy_host"));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.proxy_host_input)
+                                        .hint_text("127.0.0.1"),
+                                );
+                                ui.label(self.t("session_dialog.port"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.proxy_port_input)
+                                        .desired_width(60.0),
+                                );
+                            });
+                            ui.end_row();
+                            ui.label(self.t("session_dialog.proxy_user"));
+                            ui.text_edit_singleline(&mut self.proxy_user_input);
+                            ui.end_row();
+                            ui.label(self.t("session_dialog.proxy_password"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.proxy_pass_input)
+                                    .password(true),
+                            );
+                            ui.end_row();
+                        }
                         ui.label(self.t("session_dialog.user"));
                         ui.text_edit_singleline(&mut self.user_input);
                         ui.end_row();
@@ -1926,6 +2010,7 @@ impl RustyScpApp {
                                     port,
                                     user: self.user_input.clone(),
                                     auth,
+                                    proxy: self.proxy_params(),
                                 });
                                 self.sessions.push(s);
                                 self.active = self.sessions.len() - 1;
@@ -2112,6 +2197,15 @@ impl RustyScpApp {
         self.pass_input = site.password.clone().unwrap_or_default();
         self.key_path_input = site.key_path.clone();
         self.key_pass_input = site.key_passphrase.clone().unwrap_or_default();
+        self.proxy_sel = match site.proxy_kind.as_str() {
+            "socks5" => 1,
+            "http" => 2,
+            _ => 0,
+        };
+        self.proxy_host_input = site.proxy_host.clone();
+        self.proxy_port_input = site.proxy_port.to_string();
+        self.proxy_user_input = site.proxy_user.clone();
+        self.proxy_pass_input = site.proxy_password.clone().unwrap_or_default();
         self.site_pick = self
             .sites
             .iter()
@@ -2393,6 +2487,46 @@ impl RustyScpApp {
                             .hint_text(self.t("site_dialog.color_hint")),
                     );
                     ui.end_row();
+                    ui.label(self.t("session_dialog.proxy"));
+                    ui.horizontal(|ui| {
+                        for (kind, label) in [
+                            ("", self.t("session_dialog.proxy_none")),
+                            ("socks5", "SOCKS5".to_string()),
+                            ("http", "HTTP".to_string()),
+                        ] {
+                            if ui
+                                .selectable_label(dlg.proxy_kind == kind, label)
+                                .clicked()
+                            {
+                                dlg.proxy_kind = kind.to_string();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    if !dlg.proxy_kind.is_empty() {
+                        ui.label(self.t("session_dialog.proxy_host"));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.proxy_host_input)
+                                    .hint_text("127.0.0.1"),
+                            );
+                            ui.label(self.t("session_dialog.port"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dlg.proxy_port_input)
+                                    .desired_width(60.0),
+                            );
+                        });
+                        ui.end_row();
+                        ui.label(self.t("session_dialog.proxy_user"));
+                        ui.text_edit_singleline(&mut dlg.proxy_user_input);
+                        ui.end_row();
+                        ui.label(self.t("session_dialog.proxy_password"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dlg.proxy_pass_input)
+                                .password(true),
+                        );
+                        ui.end_row();
+                    }
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -3274,6 +3408,34 @@ impl RustyScpApp {
         if close || !open {
             self.editor = None;
         }
+    }
+
+    /// Builds the proxy params for the session dialog state.
+    fn proxy_params(&self) -> Option<ProxyParams> {
+        let kind = match self.proxy_sel {
+            1 => ProxyKind::Socks5,
+            2 => ProxyKind::Http,
+            _ => return None,
+        };
+        let host = self.proxy_host_input.trim();
+        if host.is_empty() {
+            return None;
+        }
+        Some(ProxyParams {
+            kind,
+            host: host.to_string(),
+            port: self.proxy_port_input.trim().parse().unwrap_or(1080),
+            user: if self.proxy_user_input.is_empty() {
+                None
+            } else {
+                Some(self.proxy_user_input.clone())
+            },
+            pass: if self.proxy_pass_input.is_empty() {
+                None
+            } else {
+                Some(self.proxy_pass_input.clone())
+            },
+        })
     }
 
     fn t(&self, key: &str) -> String {
