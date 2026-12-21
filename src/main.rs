@@ -59,6 +59,8 @@ struct Session {
     pending_hostkey: Option<HostKeyQuery>,
     /// Pending keyboard-interactive auth prompts.
     pending_ki: Option<KiPrompt>,
+    /// Active SSH tunnels reported by the backend.
+    tunnels: Vec<backend::TunnelInfo>,
     // Left pane = local, right pane = remote
     local_items: Vec<FileItem>,
     remote_items: Vec<FileItem>,
@@ -82,6 +84,7 @@ impl Session {
             remote_loading: false,
             pending_hostkey: None,
             pending_ki: None,
+            tunnels: Vec::new(),
             local_items,
             remote_items: Vec::new(),
             last_remote_stat: None,
@@ -124,6 +127,29 @@ impl Session {
         self.conn_params = None;
         self.pending_hostkey = None;
         self.pending_ki = None;
+        self.tunnels.clear();
+    }
+
+    fn tunnel_add(&self, local_port: u16, remote_host: &str, remote_port: u16) {
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(RemoteCmd::AddTunnel {
+                local_port,
+                remote_host: remote_host.to_string(),
+                remote_port,
+            });
+        }
+    }
+
+    fn tunnel_remove(&self, local_port: u16) {
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(RemoteCmd::RemoveTunnel { local_port });
+        }
+    }
+
+    fn tunnel_list(&self) {
+        if let Some(r) = &self.remote {
+            let _ = r.cmd_tx.send(RemoteCmd::ListTunnels);
+        }
     }
 
     fn remote_send(&self, cmd: RemoteCmd) {
@@ -429,6 +455,11 @@ struct RustyScpApp {
     clipboard: Option<Clipboard>,
     /// Pane that currently owns the keyboard focus (copy/paste target).
     pane_focus: PaneFocus,
+    /// SSH tunnel setup dialog state.
+    tunnel_dialog: bool,
+    tunnel_local: String,
+    tunnel_remote_host: String,
+    tunnel_remote_port: String,
     status_message: String,
     // Site Manager
     sites: Vec<site_manager::Site>,
@@ -781,6 +812,10 @@ impl RustyScpApp {
             sync_browse: i18n::load_pref("SyncBrowse").as_deref() == Some("1"),
             clipboard: None,
             pane_focus: PaneFocus::Remote,
+            tunnel_dialog: false,
+            tunnel_local: String::new(),
+            tunnel_remote_host: String::new(),
+            tunnel_remote_port: String::new(),
             status_message: tr(lang, "general.status_ready"),
             sites: site_manager::load_sites(),
             site_manager_open: false,
@@ -865,6 +900,9 @@ impl RustyScpApp {
                             prompts,
                             answers: Vec::new(),
                         });
+                    }
+                    RemoteEvent::Tunnels(list) => {
+                        self.sessions[i].tunnels = list;
                     }
                     RemoteEvent::OpDone { description, result } => {
                         match result {
@@ -1159,6 +1197,14 @@ impl RustyScpApp {
                     }
                     if let Some(mv) = copy_kind {
                         self.open_remote_copy_dialog(mv);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(connected, egui::Button::new(self.t("commands_menu.tunnel")))
+                        .clicked()
+                    {
+                        self.tunnel_dialog = true;
+                        self.sessions[self.active].tunnel_list();
                         ui.close();
                     }
                     if !self.custom_cmds.is_empty() {
@@ -2132,6 +2178,95 @@ impl RustyScpApp {
         }
     }
 
+    /// SSH tunnel setup: local port -> remote host:port forwards.
+    fn tunnel_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !self.tunnel_dialog {
+            return;
+        }
+        let active = self.active;
+        let mut open = true;
+        let mut add = false;
+        let mut close = false;
+        let mut remove_port: Option<u16> = None;
+        let title = self.t("tunnel.title");
+        let l_local = self.t("tunnel.local_port");
+        let l_rhost = self.t("tunnel.remote_host");
+        let l_rport = self.t("tunnel.remote_port");
+        let l_add = self.t("tunnel.add");
+        let l_empty = self.t("tunnel.empty");
+        let l_hint = self.t("tunnel.hint");
+        let l_ok = self.t("common.ok");
+        let l_cancel = self.t("common.cancel");
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(l_hint);
+                ui.add_space(4.0);
+                let tunnels = self.sessions[active].tunnels.clone();
+                if tunnels.is_empty() {
+                    ui.small(l_empty);
+                } else {
+                    egui::Grid::new("tunnel_grid").num_columns(4).show(ui, |ui| {
+                        for t in &tunnels {
+                            ui.monospace(format!("127.0.0.1:{}", t.local_port));
+                            ui.label("->");
+                            ui.monospace(format!("{}:{}", t.remote_host, t.remote_port));
+                            if ui.small_button("✕").clicked() {
+                                remove_port = Some(t.local_port);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(l_local);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tunnel_local)
+                            .desired_width(70.0),
+                    );
+                    ui.label(l_rhost);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tunnel_remote_host)
+                            .desired_width(140.0),
+                    );
+                    ui.label(l_rport);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tunnel_remote_port)
+                            .desired_width(60.0),
+                    );
+                    if ui.button(l_add).clicked() {
+                        add = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(l_ok).clicked() {
+                        close = true;
+                    }
+                    if ui.button(l_cancel).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if add {
+            let lp: u16 = self.tunnel_local.trim().parse().unwrap_or(0);
+            let rp: u16 = self.tunnel_remote_port.trim().parse().unwrap_or(0);
+            let host = self.tunnel_remote_host.trim().to_string();
+            if lp > 0 && rp > 0 && !host.is_empty() {
+                self.sessions[active].tunnel_add(lp, &host, rp);
+            } else {
+                self.log(self.t("tunnel.invalid"));
+            }
+        }
+        if let Some(port) = remove_port {
+            self.sessions[active].tunnel_remove(port);
+        }
+        self.tunnel_dialog = open && !close;
+    }
+
     /// WinSCP-style transfer settings: resume + file masks.
     fn xfer_settings_dialog(&mut self, ctx: &egui::Context) {
         if !self.xfer_dialog {
@@ -2801,6 +2936,7 @@ impl RustyScpApp {
         self.bookmarks_ui(ctx);
         self.custom_cmds_ui(ctx);
         self.remote_copy_ui(ctx);
+        self.tunnel_dialog_ui(ctx);
     }
 
     /// Prefill the session dialog from a saved site (WinSCP "Login").

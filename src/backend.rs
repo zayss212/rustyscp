@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -107,6 +107,14 @@ pub struct RemoteEntry {
     pub permissions: Option<u32>,
 }
 
+/// One active SSH local port-forward.
+#[derive(Clone, Debug)]
+pub struct TunnelInfo {
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
 #[derive(Clone)]
 pub enum RemoteCmd {
     Connect(ConnectParams),
@@ -116,6 +124,16 @@ pub enum RemoteCmd {
     Rename { from: String, to: String },
     /// Server-side copy of a remote path; `to` is the full destination.
     CopyRemote { from: String, to: String, is_dir: bool },
+    /// Open a local port forwarded through the SSH session.
+    AddTunnel {
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    },
+    /// Stop the tunnel listening on `local_port`.
+    RemoveTunnel { local_port: u16 },
+    /// Ask for the current tunnel list (replies with RemoteEvent::Tunnels).
+    ListTunnels,
     /// Deletes a file, or a directory recursively (like WinSCP).
     Remove { path: String, is_dir: bool },
     Chmod { path: String, mode: u32 },
@@ -212,6 +230,8 @@ pub enum RemoteEvent {
     ExecOut { text: String, stderr: bool },
     /// Remote command finished with its exit code (negative on signal/none).
     ExecDone { code: i32 },
+    /// Active SSH tunnels (reply to RemoteCmd::ListTunnels).
+    Tunnels(Vec<TunnelInfo>),
     /// Keyboard-interactive authentication asks for user input.
     KiPrompt {
         name: String,
@@ -361,6 +381,93 @@ enum Conn {
     Dav(Box<DavConn>),
 }
 
+/// A running local port-forward: accept loop thread + stop flag.
+struct TunnelEntry {
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+fn tunnel_infos(tunnels: &[TunnelEntry]) -> Vec<TunnelInfo> {
+    tunnels
+        .iter()
+        .map(|t| TunnelInfo {
+            local_port: t.local_port,
+            remote_host: t.remote_host.clone(),
+            remote_port: t.remote_port,
+        })
+        .collect()
+}
+
+/// Binds `127.0.0.1:local_port` and spawns an accept thread that opens
+/// a direct-tcpip channel per connection and pipes bytes both ways.
+fn start_tunnel(
+    tunnels: &mut Vec<TunnelEntry>,
+    handle: Arc<RusshHandle>,
+    rt: tokio::runtime::Handle,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+) -> Result<(), String> {
+    if tunnels.iter().any(|t| t.local_port == local_port) {
+        return Err(format!("port {local_port} already forwarded"));
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", local_port))
+        .map_err(|e| format!("bind 127.0.0.1:{local_port}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("listener: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let entry = TunnelEntry {
+        local_port,
+        remote_host: remote_host.clone(),
+        remote_port,
+        stop: Arc::clone(&stop),
+    };
+    tunnels.push(entry);
+    thread::Builder::new()
+        .name(format!("rustyscp-tunnel-{local_port}"))
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        let handle = Arc::clone(&handle);
+                        let rt = rt.clone();
+                        let host = remote_host.clone();
+                        rt.spawn(async move {
+                            let _ = tunnel_pipe(handle, sock, host, remote_port).await;
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| format!("spawn tunnel thread: {e}"))?;
+    Ok(())
+}
+
+/// Pipes one accepted local connection through a direct-tcpip channel.
+async fn tunnel_pipe(
+    handle: Arc<RusshHandle>,
+    sock: std::net::TcpStream,
+    remote_host: String,
+    remote_port: u16,
+) -> Result<(), String> {
+    sock.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut local = tokio::net::TcpStream::from_std(sock).map_err(|e| e.to_string())?;
+    let channel = handle
+        .channel_open_direct_tcpip(&remote_host, remote_port as u32, "127.0.0.1", 0)
+        .await
+        .map_err(|e| format!("direct-tcpip: {e}"))?;
+    let mut remote = channel.into_stream();
+    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+    Ok(())
+}
+
 fn worker(
     cmd_rx: Receiver<RemoteCmd>,
     evt_tx: Sender<RemoteEvent>,
@@ -375,6 +482,8 @@ fn worker(
     let mut dav_params: Option<ConnectParams> = None;
     // Running transfers by id, for pause/resume/cancel from the queue UI.
     let mut ctls: HashMap<u64, TransferState> = HashMap::new();
+    // Active SSH local port-forwards.
+    let mut tunnels: Vec<TunnelEntry> = Vec::new();
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -533,6 +642,51 @@ fn worker(
                     description: format!("COPY {from} -> {to}"),
                     result,
                 });
+            }
+            RemoteCmd::AddTunnel { local_port, remote_host, remote_port } => {
+                let result = match &conn {
+                    Some(Conn::Sftp(s)) => start_tunnel(
+                        &mut tunnels,
+                        s.handle.clone(),
+                        s.rt.handle().clone(),
+                        local_port,
+                        remote_host.clone(),
+                        remote_port,
+                    ),
+                    Some(Conn::Scp(s)) => start_tunnel(
+                        &mut tunnels,
+                        s.handle.clone(),
+                        s.rt.handle().clone(),
+                        local_port,
+                        remote_host.clone(),
+                        remote_port,
+                    ),
+                    _ => Err("Tunnels require an SSH (SFTP/SCP) connection".to_string()),
+                };
+                match result {
+                    Ok(()) => {
+                        let _ = evt_tx.send(RemoteEvent::Log(format!(
+                            "Tunnel 127.0.0.1:{local_port} -> {remote_host}:{remote_port}"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = evt_tx.send(RemoteEvent::Log(format!("Tunnel failed: {e}")));
+                    }
+                }
+                let _ = evt_tx.send(RemoteEvent::Tunnels(tunnel_infos(&tunnels)));
+            }
+            RemoteCmd::RemoveTunnel { local_port } => {
+                if let Some(pos) = tunnels.iter().position(|t| t.local_port == local_port) {
+                    tunnels[pos].stop.store(true, Ordering::Relaxed);
+                    tunnels.remove(pos);
+                    let _ = evt_tx.send(RemoteEvent::Log(format!(
+                        "Tunnel on port {local_port} closed"
+                    )));
+                }
+                let _ = evt_tx.send(RemoteEvent::Tunnels(tunnel_infos(&tunnels)));
+            }
+            RemoteCmd::ListTunnels => {
+                let _ = evt_tx.send(RemoteEvent::Tunnels(tunnel_infos(&tunnels)));
             }
             RemoteCmd::Remove { path, is_dir } => {
                 let result = with_conn(&mut conn, |c| remote_remove(c, &path, is_dir));
@@ -810,6 +964,10 @@ fn worker(
                 ftp_params = None;
                 dav_params = None;
                 ctls.clear();
+                for t in &tunnels {
+                    t.stop.store(true, Ordering::Relaxed);
+                }
+                tunnels.clear();
                 let _ = evt_tx.send(RemoteEvent::Closed);
             }
             RemoteCmd::TransferCtl { tid, action } => {
