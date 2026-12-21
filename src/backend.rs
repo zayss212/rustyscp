@@ -77,6 +77,7 @@ pub struct ConnectParams {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProxyKind {
+    Socks4,
     Socks5,
     Http,
 }
@@ -1008,6 +1009,36 @@ fn socks5_handshake(
     Ok(())
 }
 
+/// SOCKS4/SOCKS4a CONNECT (no authentication in the classic protocol).
+fn socks4_handshake(
+    s: &mut TcpStream,
+    target_host: &str,
+    target_port: u16,
+) -> Result<(), String> {
+    let mut req = vec![0x04, 0x01];
+    req.extend(target_port.to_be_bytes());
+    match target_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            req.extend(ip.octets());
+            req.push(0x00); // userid terminator (empty userid)
+        }
+        _ => {
+            // SOCKS4a: 0.0.0.x with x != 0, domain after the userid.
+            req.extend([0, 0, 0, 1]);
+            req.push(0x00);
+            req.extend(target_host.as_bytes());
+            req.push(0x00);
+        }
+    }
+    s.write_all(&req).map_err(|e| format!("socks4 connect: {e}"))?;
+    let mut resp = [0u8; 8];
+    s.read_exact(&mut resp).map_err(|e| format!("socks4 reply: {e}"))?;
+    if resp[1] != 0x5A {
+        return Err(format!("SOCKS4 connect failed (code {})", resp[1]));
+    }
+    Ok(())
+}
+
 fn http_connect_handshake(
     s: &mut TcpStream,
     proxy: &ProxyParams,
@@ -1059,6 +1090,7 @@ pub(crate) fn proxy_connect_stream(
         .and_then(|_| s.set_write_timeout(Some(Duration::from_secs(30))))
         .map_err(|e| format!("proxy timeout: {e}"))?;
     match px.kind {
+        ProxyKind::Socks4 => socks4_handshake(&mut s, host, port)?,
         ProxyKind::Socks5 => socks5_handshake(&mut s, px, host, port)?,
         ProxyKind::Http => http_connect_handshake(&mut s, px, host, port)?,
     }

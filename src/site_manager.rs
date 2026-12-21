@@ -108,6 +108,7 @@ impl Site {
     /// Builds the proxy params when a proxy kind is configured.
     pub fn proxy_params(&self) -> Option<ProxyParams> {
         let kind = match self.proxy_kind.as_str() {
+            "socks4" => ProxyKind::Socks4,
             "socks5" => ProxyKind::Socks5,
             "http" => ProxyKind::Http,
             _ => return None,
@@ -272,7 +273,7 @@ pub fn load_sites() -> Vec<Site> {
         let password = keyring_get(&site_key)
             .or_else(|| kv.get("Password").map(|p| ini_unescape(p)).filter(|p| !p.is_empty()));
         let proxy_kind = match get("ProxyKind").as_str() {
-            "socks5" | "http" => get("ProxyKind"),
+            "socks4" | "socks5" | "http" => get("ProxyKind"),
             _ => String::new(),
         };
         let proxy_port = get("ProxyPort").parse().unwrap_or(1080);
@@ -414,6 +415,7 @@ pub fn import_winscp_ini(path: &std::path::Path) -> Result<Vec<Site>, String> {
             color: String::new(),
             // WinSCP ProxyMethod: 1=SOCKS4, 2=SOCKS5, 3=HTTP, 4=HTTPS.
             proxy_kind: match get("ProxyMethod").parse::<u32>().unwrap_or(0) {
+                1 => "socks4".to_string(),
                 2 => "socks5".to_string(),
                 3 => "http".to_string(),
                 _ => String::new(),

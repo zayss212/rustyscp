@@ -51,6 +51,8 @@ struct Session {
     remote_proto: String,
     /// Parameters of the active connection (for Generate URL, etc.).
     conn_params: Option<ConnectParams>,
+    /// WinSCP-style tab colour, taken from the site definition.
+    tab_color: Option<egui::Color32>,
     remote_loading: bool,
     pending_hostkey: Option<HostKeyQuery>,
     // Left pane = local, right pane = remote
@@ -72,6 +74,7 @@ impl Session {
             remote: None,
             remote_proto: String::new(),
             conn_params: None,
+            tab_color: None,
             remote_loading: false,
             pending_hostkey: None,
             local_items,
@@ -281,6 +284,24 @@ fn url_encode_path(path: &str) -> String {
     out
 }
 
+/// Maps a WinSCP-style colour name to an egui colour for tab labels.
+fn site_color(name: &str) -> Option<egui::Color32> {
+    let c = match name.to_ascii_lowercase().as_str() {
+        "red" => egui::Color32::from_rgb(0xC0, 0x39, 0x2B),
+        "green" => egui::Color32::from_rgb(0x1E, 0x7A, 0x34),
+        "blue" => egui::Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        "yellow" => egui::Color32::from_rgb(0xB4, 0x86, 0x0B),
+        "purple" => egui::Color32::from_rgb(0x7C, 0x3A, 0xED),
+        "orange" => egui::Color32::from_rgb(0xEA, 0x58, 0x0C),
+        "teal" => egui::Color32::from_rgb(0x0D, 0x94, 0x88),
+        "gray" | "grey" => egui::Color32::from_rgb(0x6B, 0x72, 0x80),
+        "pink" => egui::Color32::from_rgb(0xDB, 0x27, 0x7A),
+        "brown" => egui::Color32::from_rgb(0x92, 0x4E, 0x0E),
+        _ => return None,
+    };
+    Some(c)
+}
+
 fn drive_letters() -> Vec<(String, PathBuf)> {
     #[cfg(windows)]
     {
@@ -326,6 +347,8 @@ struct RustyScpApp {
     pref_theme: egui::ThemePreference,
     pref_show_hidden: bool,
     pref_confirm_delete: bool,
+    /// Session log file path (WinSCP logging); empty = disabled.
+    log_file: String,
     op_dialog: Option<OpDialog>,
     path_edit: String,
     remote_edit: String,
@@ -642,6 +665,7 @@ impl RustyScpApp {
             },
             pref_show_hidden: i18n::load_pref("ShowHidden").as_deref() != Some("0"),
             pref_confirm_delete: i18n::load_pref("ConfirmDelete").as_deref() != Some("0"),
+            log_file: i18n::load_pref("LogFile").unwrap_or_default(),
             op_dialog: None,
             path_edit: String::new(),
             remote_edit: String::new(),
@@ -1149,8 +1173,12 @@ impl RustyScpApp {
                 for i in 0..self.sessions.len() {
                     let s = &mut self.sessions[i];
                     let label = format!(" {} {} ", if s.connected { "●" } else { "○" }, s.name);
+                    let mut text = egui::RichText::new(label).monospace();
+                    if let Some(c) = s.tab_color {
+                        text = text.color(c);
+                    }
                     if ui
-                        .selectable_label(self.active == i, egui::RichText::new(label).monospace())
+                        .selectable_label(self.active == i, text)
                         .clicked()
                     {
                         self.active = i;
@@ -1540,6 +1568,27 @@ impl RustyScpApp {
         });
         let _ = inner;
         if let Some(payload) = dropped {
+            // Remote -> remote copy: payloads "R:<path>" / "RD:<path>".
+            let remote_src = payload
+                .strip_prefix("RD:")
+                .map(|r| (r, true))
+                .or_else(|| payload.strip_prefix("R:").map(|r| (r, false)));
+            if let Some((from, is_dir)) = remote_src {
+                let name = PathBuf::from(from)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| from.to_string());
+                let to = join_remote(&remote_path_for_drop, &name);
+                if to != from {
+                    self.log(self.tf("log.remote_copy", &[("from", from), ("to", &to)]));
+                    self.sessions[active].remote_send(RemoteCmd::CopyRemote {
+                        from: from.to_string(),
+                        to,
+                        is_dir,
+                    });
+                }
+                return;
+            }
             let parsed = payload
                 .strip_prefix("LD:")
                 .map(|n| (n, true))
@@ -1851,6 +1900,7 @@ impl RustyScpApp {
         let mut theme = self.pref_theme;
         let mut show_hidden = self.pref_show_hidden;
         let mut confirm_delete = self.pref_confirm_delete;
+        let mut log_file = self.log_file.clone();
         let title = self.t("prefs.title");
         let l_theme = self.t("prefs.theme");
         let l_theme_sys = self.t("prefs.theme_system");
@@ -1858,6 +1908,8 @@ impl RustyScpApp {
         let l_theme_dark = self.t("prefs.theme_dark");
         let l_hidden = self.t("prefs.show_hidden");
         let l_confirm = self.t("prefs.confirm_delete");
+        let l_logfile = self.t("prefs.log_file");
+        let l_browse = self.t("site_dialog.browse");
         let l_interface = self.t("prefs.interface");
         let l_commander = self.t("prefs.commander");
         let l_ok = self.t("common.ok");
@@ -1888,6 +1940,22 @@ impl RustyScpApp {
                 ui.checkbox(&mut confirm_delete, l_confirm);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.label(l_logfile);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut log_file)
+                            .hint_text(self.t("prefs.log_file_hint")),
+                    );
+                    if ui.button(l_browse).clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("rustyscp.log")
+                            .save_file()
+                        {
+                            log_file = path.display().to_string();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
                     if ui.button(l_ok).clicked() {
                         apply = true;
                     }
@@ -1900,9 +1968,11 @@ impl RustyScpApp {
             self.pref_theme = theme;
             self.pref_show_hidden = show_hidden;
             self.pref_confirm_delete = confirm_delete;
+            self.log_file = log_file;
             i18n::save_pref("Theme", theme.name());
             i18n::save_pref("ShowHidden", if show_hidden { "1" } else { "0" });
             i18n::save_pref("ConfirmDelete", if confirm_delete { "1" } else { "0" });
+            i18n::save_pref("LogFile", &self.log_file);
             self.prefs_open = false;
         } else {
             self.prefs_open = open && !cancel;
@@ -2014,8 +2084,9 @@ impl RustyScpApp {
                                             self.key_pass_input =
                                                 site.key_passphrase.clone().unwrap_or_default();
                                             self.proxy_sel = match site.proxy_kind.as_str() {
-                                                "socks5" => 1,
-                                                "http" => 2,
+                                                "socks4" => 1,
+                                                "socks5" => 2,
+                                                "http" => 3,
                                                 _ => 0,
                                             };
                                             self.proxy_host_input = site.proxy_host.clone();
@@ -2054,8 +2125,9 @@ impl RustyScpApp {
                         ui.horizontal(|ui| {
                             for (i, label) in [
                                 (0usize, self.t("session_dialog.proxy_none")),
-                                (1, "SOCKS5".to_string()),
-                                (2, "HTTP".to_string()),
+                                (1, "SOCKS4".to_string()),
+                                (2, "SOCKS5".to_string()),
+                                (3, "HTTP".to_string()),
                             ] {
                                 if ui.selectable_label(self.proxy_sel == i, label).clicked() {
                                     self.proxy_sel = i;
@@ -2158,6 +2230,9 @@ impl RustyScpApp {
                                 };
                                 let mut s = Session::new(&name);
                                 s.remote_path = "/".to_string();
+                                if self.site_pick < self.sites.len() {
+                                    s.tab_color = site_color(&self.sites[self.site_pick].color);
+                                }
                                 s.connect_remote(ConnectParams {
                                     protocol: self.proto_sel,
                                     host: host.clone(),
@@ -2356,8 +2431,9 @@ impl RustyScpApp {
         self.key_path_input = site.key_path.clone();
         self.key_pass_input = site.key_passphrase.clone().unwrap_or_default();
         self.proxy_sel = match site.proxy_kind.as_str() {
-            "socks5" => 1,
-            "http" => 2,
+            "socks4" => 1,
+            "socks5" => 2,
+            "http" => 3,
             _ => 0,
         };
         self.proxy_host_input = site.proxy_host.clone();
@@ -2757,6 +2833,7 @@ impl RustyScpApp {
                     ui.horizontal(|ui| {
                         for (kind, label) in [
                             ("", self.t("session_dialog.proxy_none")),
+                            ("socks4", "SOCKS4".to_string()),
                             ("socks5", "SOCKS5".to_string()),
                             ("http", "HTTP".to_string()),
                         ] {
@@ -4002,8 +4079,9 @@ impl RustyScpApp {
     /// Builds the proxy params for the session dialog state.
     fn proxy_params(&self) -> Option<ProxyParams> {
         let kind = match self.proxy_sel {
-            1 => ProxyKind::Socks5,
-            2 => ProxyKind::Http,
+            1 => ProxyKind::Socks4,
+            2 => ProxyKind::Socks5,
+            3 => ProxyKind::Http,
             _ => return None,
         };
         let host = self.proxy_host_input.trim();
@@ -4036,7 +4114,18 @@ impl RustyScpApp {
     }
 
     fn log(&mut self, msg: impl Into<String>) {
-        self.console_lines.push(msg.into());
+        let msg = msg.into();
+        if !self.log_file.is_empty() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_file)
+            {
+                let _ = writeln!(f, "{}", msg);
+            }
+        }
+        self.console_lines.push(msg);
         if self.console_lines.len() > 500 {
             self.console_lines.remove(0);
         }
